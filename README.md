@@ -78,7 +78,8 @@ openapi-mcp-generator --input path/to/openapi.json --output path/to/output/dir -
 ```
 
 The [`examples/`](./examples) folder holds the Swagger Petstore generated with 5.0 for stdio
-(`petstore-mcp`), web (`pet-store-sse`) and StreamableHTTP (`pet-store-streamable-http`).
+(`petstore-mcp`), web (`pet-store-sse`) and StreamableHTTP (`pet-store-streamable-http`), plus a
+[Floo deployment example](./examples/floo) for hosting a generated server.
 
 ### CLI Options
 
@@ -317,6 +318,17 @@ Highlights:
 - `--custom-auth`, `--port`, `--insecure`, `--generate-lib`, and `--oauth-creds-in-body` do not apply to this target and are ignored with a warning.
 
 Local development: `cp .dev.vars.example .dev.vars`, uncomment and fill in the secrets you use, then `npm run dev` (serves `http://localhost:8787/mcp`). Connect with the [MCP Inspector](https://github.com/modelcontextprotocol/inspector) or, from Claude Desktop, via [mcp-remote](https://www.npmjs.com/package/mcp-remote).
+
+### Deploying to Floo
+
+A generated `streamable-http` server is a plain Node.js service (listens on `PORT`, MCP at
+`/mcp`, health check at `/health`), so it can be hosted on
+[Floo](https://getfloo.com/docs/guides/mcp), which runs production web apps for agents with
+secrets/env and logs managed through its MCP server. See
+[`examples/floo`](./examples/floo) for the full walkthrough: generate with
+`--transport=streamable-http --inbound-auth bearer`, deploy the project as a Node.js 22 service
+through the Floo MCP server, and set the upstream credential variables and `MCP_AUTH_TOKEN` as
+Floo secrets.
 
 ### Transport Comparison
 
