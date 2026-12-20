@@ -31,6 +31,7 @@ const EXAMPLES = [
   { name: 'Context7', url: 'https://mcp.context7.com/mcp' },
   { name: 'GitMCP (React)', url: 'https://gitmcp.io/facebook/react' },
   { name: 'Hugging Face', url: 'https://huggingface.co/mcp' },
+  { name: 'Health Vietnam', url: 'https://healthvietnam.com/mcp' },
 ];
 
 const $ = (id) => document.getElementById(id);
