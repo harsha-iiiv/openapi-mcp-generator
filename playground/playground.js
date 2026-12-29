@@ -2370,7 +2370,7 @@ function renderElicitation(item, body, actions, button) {
         { id },
         h('option', { value: '', text: required.has(name) ? 'Choose…' : '(not set)' }),
         options.map(([, text], i) =>
-          h('option', { value: String(i), text: text || '(empty string)' })
+          h('option', { value: String(i), text: text === '' ? '(empty string)' : String(text) })
         )
       );
       // Index zero is the placeholder. An empty string can itself be a valid choice.
