@@ -501,8 +501,10 @@ Keep the token in the environment or the generated project's private `.env` file
 
 `--toolguard` is ignored with a warning for the `cloudflare-worker` target and with `--generate-lib`
 (a library build does not start a server). Regenerating with `--force` but without `--toolguard`
-leaves an existing `toolguard.yaml` in place and warns that its allow-list may be outdated. The stdio guard runs through `npx`. Set `mode: monitor` in `toolguard.yaml` to log
-and warn without blocking while you try it.
+leaves an existing `toolguard.yaml` in place and warns that its allow-list may be outdated.
+The generated TypeScript configuration excludes inactive HTTP launchers so you can keep local
+edits and rebuild after disabling Toolguard. The stdio guard runs through `npx`.
+Set `mode: monitor` in `toolguard.yaml` to log and warn without blocking while you try it.
 
 ---
 

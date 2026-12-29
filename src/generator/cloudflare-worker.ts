@@ -18,6 +18,7 @@ import {
   generateToolDefinitionMap,
   withoutOutputSchemas,
 } from '../utils/code-gen.js';
+import { inactiveHttpSources } from './config-files.js';
 import { generateWorkerPlaygroundModule } from './playground.js';
 
 /** A single generated file, relative to the output project root. */
@@ -1032,6 +1033,7 @@ export function generateWorkerTsconfig(): string {
       noEmit: true,
     },
     include: ['src/**/*.ts'],
+    exclude: inactiveHttpSources('cloudflare-worker'),
   };
   return JSON.stringify(data, null, 2) + '\n';
 }

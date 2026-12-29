@@ -306,6 +306,46 @@ describe('--toolguard CLI', () => {
     expect(guard(out, { TOOLGUARD_PORT: '43123' }).stdout).toContain('http://localhost:43123/mcp');
   });
 
+  it.each([
+    ['streamable-http', 'streamable-http', []],
+    ['web', 'web', []],
+    ['web', 'web', ['--generate-lib', '--toolguard']],
+    ['streamable-http', 'stdio', ['--toolguard']],
+    ['web', 'cloudflare-worker', []],
+  ] as const)(
+    'excludes obsolete HTTP sources when regenerating %s as %s with %j',
+    (from, to, flags) => {
+      const out = fs.mkdtempSync(path.join(workdir, 'regenerate-'));
+      const guarded = ['--transport', from, '--toolguard'];
+      generate(out, guarded);
+      const launcher = path.join(out, 'src/start-guarded.ts');
+      fs.appendFileSync(launcher, '\n// Local customization\n');
+      const original = fs.readFileSync(launcher, 'utf8');
+      const policy = fs.readFileSync(path.join(out, 'toolguard.yaml'), 'utf8');
+      generate(out, ['--transport', to, ...flags]);
+      const pkg = JSON.parse(fs.readFileSync(path.join(out, 'package.json'), 'utf8'));
+      expect(pkg.dependencies['mcp-toolguard-cli']).toBeUndefined();
+      expect(fs.readFileSync(launcher, 'utf8')).toBe(original);
+      if (to !== 'stdio') {
+        expect(fs.readFileSync(path.join(out, 'toolguard.yaml'), 'utf8')).toBe(policy);
+      }
+
+      // The repo itself installs Toolguard, which can hide a missing dependency during compilation.
+      const config = execFileSync(
+        process.execPath,
+        [path.join(repoRoot, 'node_modules/typescript/bin/tsc'), '--showConfig', '-p', out],
+        { encoding: 'utf8' }
+      );
+      const files: string[] = JSON.parse(config).files;
+      expect(files).toContain('./src/index.ts');
+      expect(files).not.toContain('./src/start-guarded.ts');
+      if (from !== to) {
+        expect(files).not.toContain('./src/streamable-http.ts');
+        expect(files).not.toContain('./src/web-server.ts');
+      }
+    }
+  );
+
   it('--force without --toolguard keeps an existing toolguard.yaml but warns it may be stale', () => {
     const out = path.join(workdir, 'stale');
     generate(out, ['--toolguard']);

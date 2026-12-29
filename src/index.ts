@@ -446,6 +446,7 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
     }
     const withToolguard =
       Boolean(options.toolguard) && supportsToolguard(options.transport) && !options.generateLib;
+    const withHttpGuard = withToolguard && HTTP_TRANSPORTS.includes(transport);
     const toolguardOpts = {
       bearer: inboundAuth === 'bearer' && HTTP_TRANSPORTS.includes(transport),
     };
@@ -486,11 +487,11 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
       serverVersion,
       options.transport as TransportType,
       withToolguard ? { 'start:guarded': toolguardStartScript(serverName, transport) } : undefined,
-      withToolguard && HTTP_TRANSPORTS.includes(transport)
+      withHttpGuard
     );
 
     console.error('Generating tsconfig.json...');
-    const tsconfigJsonContent = generateTsconfigJson();
+    const tsconfigJsonContent = generateTsconfigJson(transport, withHttpGuard);
 
     console.error('Generating .gitignore...');
     const gitignoreContent = generateGitignore();
@@ -547,7 +548,7 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
       const policyPath = path.join(outputDir, TOOLGUARD_POLICY_FILE);
       await fs.writeFile(policyPath, toolguardPolicy);
       console.error(` -> Created ${policyPath}`);
-      if (transport === 'web' || transport === 'streamable-http') {
+      if (withHttpGuard) {
         const launcher = generateHttpGuardLauncher(
           serverName,
           transport,
