@@ -1,6 +1,7 @@
 name: check
 
 on:
+  workflow_call:
   pull_request:
     types: [opened, synchronize, reopened, edited]
 
@@ -10,21 +11,25 @@ permissions:
 jobs:
   format-and-build:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+        uses: actions/checkout@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: '22.x'
+          node-version: ${{ matrix.node }}
           cache: 'npm'
           cache-dependency-path: '**/package-lock.json'
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Check dependencies for high and critical advisories
+        run: npm audit --audit-level=high
 
       - name: Format check
         run: npm run format.check
