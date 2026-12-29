@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.1.0] - 2026-12-28
+
 ### Added
 
 - **`--toolguard`** (opt-in). The generated project also gets a `toolguard.yaml` and a
@@ -30,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Generated SSE and Streamable HTTP projects require Node.js 22.12 or later for `@hono/node-server`.
 - Generated Node and Worker servers share a configurable 30-second deadline across OAuth and API
   calls, propagate cancellation and limit responses to 10 MiB by default (1 MiB maximum for tokens).
   Node logs correlated outcomes and both runtimes omit upstream HTTP error bodies from tool errors.
@@ -41,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The playground clears session-specific controls on disconnect, prompts before sharing links
+  that may contain credentials and preserves nullable inputs and empty-string choices.
+- Generated servers escape spec-derived strings in TypeScript and reject path values that would
+  resolve to a different endpoint through dot-segment normalization.
 - Path and header parameters serialize arrays and objects by style and explode settings. Inputs
   sharing a name across locations or with a request body get distinct MCP arguments.
 - Generated tools ignore reserved header parameters and OpenAPI 3.0 bodies on methods with
