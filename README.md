@@ -486,6 +486,8 @@ entry from the project directory (if your client supports a working directory) o
 from `.env` in the entry's `env` object, as above.
 
 For `web` and `streamable-http`, the generated project installs `mcp-toolguard-cli@0.2.0`.
+Its npm override selects a patched Zod 4 release for Toolguard. If you use another package
+manager, verify that it honors the override when installing dependencies.
 Build and start the server first (`npm run build`, then `npm run start:web` or `npm run start:http`).
 Point your MCP client at `node /abs/path/to/project/build/start-guarded.js` or run
 `npm run start:guarded` from the project. The launcher reads the explicit `--port` or

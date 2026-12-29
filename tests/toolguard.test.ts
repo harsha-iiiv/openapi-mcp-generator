@@ -230,6 +230,7 @@ describe('--toolguard CLI', () => {
       out,
     ]);
     expect(pkg.dependencies['mcp-toolguard-cli']).toBe(TOOLGUARD_VERSION);
+    expect(pkg.overrides).toEqual({ [TOOLGUARD_PACKAGE]: { zod: '^4.6.6' } });
     // Compile against the real library, then observe the in-memory call from a separate cwd.
     const mock = path.join(out, 'node_modules/mcp-toolguard-cli');
     fs.mkdirSync(mock, { recursive: true });

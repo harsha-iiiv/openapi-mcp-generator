@@ -1,3 +1,5 @@
+import { TOOLGUARD_PACKAGE, TOOLGUARD_VERSION } from './toolguard.js';
+
 /**
  * Generates the content of package.json for the MCP server
  *
@@ -5,7 +7,7 @@
  * @param serverVersion Server version
  * @param transportType Type of transport to use (stdio, web, or streamable-http)
  * @param extraScripts Additional npm scripts, e.g. start:guarded
- * @param extraDependencies Runtime dependencies used by optional generated files
+ * @param withHttpGuard Install the in-process guard for an HTTP transport
  * @returns JSON string for package.json
  */
 export function generatePackageJson(
@@ -13,7 +15,7 @@ export function generatePackageJson(
   serverVersion: string,
   transportType: string = 'stdio',
   extraScripts?: Record<string, string>,
-  extraDependencies?: Record<string, string>
+  withHttpGuard = false
 ): string {
   const includeWebDeps = transportType === 'web' || transportType === 'streamable-http';
 
@@ -65,7 +67,11 @@ export function generatePackageJson(
   }
 
   if (extraScripts) Object.assign(packageData.scripts, extraScripts);
-  if (extraDependencies) Object.assign(packageData.dependencies, extraDependencies);
+  if (includeWebDeps && withHttpGuard) {
+    packageData.dependencies['mcp-toolguard-cli'] = TOOLGUARD_VERSION;
+    // Toolguard 0.2.0 declares Zod 3. Its MCP SDK supports patched Zod 4 (GHSA-mrhx-c7xc-m3w5).
+    packageData.overrides = { [TOOLGUARD_PACKAGE]: { zod: '^4.6.6' } };
+  }
 
   return JSON.stringify(packageData, null, 2);
 }

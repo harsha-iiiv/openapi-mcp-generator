@@ -37,7 +37,6 @@ import {
   INBOUND_TOKENS_ENV,
   INBOUND_TOKEN_ENV,
   TOOLGUARD_POLICY_FILE,
-  TOOLGUARD_VERSION,
   generateHttpGuardLauncher,
   generateToolguardPolicy,
   supportsToolguard,
@@ -488,8 +487,6 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
       options.transport as TransportType,
       withToolguard ? { 'start:guarded': toolguardStartScript(serverName, transport) } : undefined,
       withToolguard && HTTP_TRANSPORTS.includes(transport)
-        ? { 'mcp-toolguard-cli': TOOLGUARD_VERSION }
-        : undefined
     );
 
     console.error('Generating tsconfig.json...');
