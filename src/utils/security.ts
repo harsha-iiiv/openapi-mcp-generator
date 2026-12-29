@@ -821,6 +821,7 @@ async function executeApiTool(
     if (urlPath.includes('{')) {
         throw new Error(\`Failed to resolve path parameters: \${urlPath}\`);
     }
+    assertNoDotSegments(urlPath);
     
     // Construct the full URL (operation and path-item servers win over the base URL)
     const baseUrl = resolveOperationBaseUrl(definition.serverUrl, API_BASE_URL);

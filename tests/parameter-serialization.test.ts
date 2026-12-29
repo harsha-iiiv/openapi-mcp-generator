@@ -399,6 +399,37 @@ describe('query parameter serialization', () => {
 });
 
 describe('path parameter serialization', () => {
+  const defaults = Object.fromEntries(pathParameters.map(({ name }) => [name, 'item']));
+
+  it.each([
+    { simple: '.' },
+    { simple: '..' },
+    { label: '.' },
+    { label: '' },
+    { labelExploded: ['', ''] },
+  ])('rejects dot segments after expansion without calling the API: %j', async (values) => {
+    for (const { label, call } of targets) {
+      const before = upstream.requests.length;
+      const result = await call('pathParameters', { ...defaults, ...values });
+      expect.soft(result.isError, label).toBe(true);
+      expect.soft(result.content[0].text, label).toContain('dot segment');
+      expect.soft(upstream.requests.length, label).toBe(before);
+    }
+  });
+
+  it('allows dots within path segments', async () => {
+    for (const { label, call } of targets) {
+      const seen = await lastRequest(call, label, 'pathParameters', {
+        ...defaults,
+        simple: '..x',
+        simpleExploded: 'v1.2',
+        label: '.file',
+        matrix: '..',
+      });
+      expect(seen.path, label).toBe('/path/..x/v1.2/..file/.item/;matrix=../;matrixExploded=item');
+    }
+  });
+
   it.each([
     { value: [], expected: '/items/colors' },
     { value: {}, expected: '/items/colors' },

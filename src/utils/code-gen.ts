@@ -109,6 +109,13 @@ export function generateRequestSerializationCode(): string {
   return `
 const JSON_MEDIA_TYPE = ${JSON_MEDIA_TYPE};
 
+/** URL parsers normalize dot segments, including ones formed by label delimiters. */
+function assertNoDotSegments(path: string): void {
+  if (path.split('/').some(segment => /^(?:[.]|%2e){1,2}$/i.test(segment))) {
+    throw new Error('The expanded request path contains a dot segment. Check the path parameters.');
+  }
+}
+
 function serializeRequestBody(value: unknown, contentType: string, rawJsonBody = false): string {
   if (!JSON_MEDIA_TYPE.test(contentType)) return String(value);
   if (rawJsonBody && typeof value === 'string') {

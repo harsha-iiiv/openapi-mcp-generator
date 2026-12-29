@@ -488,6 +488,7 @@ async function executeApiTool(
       };
     }
 
+    assertNoDotSegments(pathName);
     const url = new URL(baseUrl + pathName);
     for (const [name, value] of queryPairs) url.searchParams.append(name, value);
 
