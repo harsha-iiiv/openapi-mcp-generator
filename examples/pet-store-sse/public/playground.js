@@ -2357,21 +2357,27 @@ function renderElicitation(item, body, actions, button) {
           .map((l) => l.firstChild)
           .filter((b) => b.checked)
           .map((b) => b.value);
+        if (!picked.length && !required.has(name)) return undefined;
         if (prop.minItems !== undefined && picked.length < prop.minItems)
           throw new Error(`Pick at least ${prop.minItems}.`);
         if (prop.maxItems !== undefined && picked.length > prop.maxItems)
           throw new Error(`Pick at most ${prop.maxItems}.`);
-        return picked.length || required.has(name) ? picked : undefined;
+        return picked;
       };
     } else if (options) {
       control = h(
         'select',
         { id },
         h('option', { value: '', text: required.has(name) ? 'Choose…' : '(not set)' }),
-        options.map(([value, text]) => h('option', { value, text }))
+        options.map(([, text], i) =>
+          h('option', { value: String(i), text: text || '(empty string)' })
+        )
       );
-      if (prop.default !== undefined) control.value = prop.default;
-      get = () => control.value || undefined;
+      // Index zero is the placeholder. An empty string can itself be a valid choice.
+      if (prop.default !== undefined) {
+        control.selectedIndex = options.findIndex(([value]) => value === prop.default) + 1;
+      }
+      get = () => options[control.selectedIndex - 1]?.[0];
     } else if (prop.type === 'boolean') {
       control = h('input', { id, type: 'checkbox' });
       control.checked = Boolean(prop.default);
