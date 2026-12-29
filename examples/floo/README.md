@@ -41,6 +41,22 @@ client supports it:
 
 ## 3. Deploy
 
+This walkthrough assumes a Floo-hosted repository. New Floo-hosted apps default to
+`accounts`, so the Floo gateway requires a sign-in before a client can reach `/mcp`.
+New GitHub-backed apps default to `public`. Check the
+[access mode for the deployment environment](https://getfloo.com/docs/cli/deploy#who-can-open-the-app).
+
+For clients that send only the MCP bearer token, keep `--inbound-auth bearer` enabled,
+set `MCP_AUTH_TOKEN` as a Floo secret and set the following in `floo.app.toml` before deployment.
+This makes the app publicly reachable, including `/health` and the playground. The generated
+server's bearer check then controls access to `/mcp`. Set `MCP_PLAYGROUND=off` to disable
+the playground.
+
+```toml
+[app]
+access_mode = "public"
+```
+
 Ask your agent to deploy the generated project on Floo as a Node.js 22 service with:
 
 - **Build command:** `npm install && npm run build`
@@ -62,6 +78,6 @@ Set the runtime configuration as Floo env vars / secrets, never committed to the
 
 ## 4. Connect a client
 
-Point any Streamable HTTP MCP client at the deployed URL's `/mcp` path, sending the
-`MCP_AUTH_TOKEN` bearer header if you enabled inbound auth. Tool calls proxy to your upstream
-API exactly as they do locally; Floo only hosts the generated server and its secrets.
+Point a Streamable HTTP MCP client at the deployed URL's `/mcp` path and send
+`Authorization: Bearer <MCP_AUTH_TOKEN>`. Verify that a client without the token receives
+HTTP 401 and that the authenticated client can list tools.
