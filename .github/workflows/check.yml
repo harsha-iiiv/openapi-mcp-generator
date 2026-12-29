@@ -9,7 +9,6 @@ permissions:
 
 jobs:
   format-and-build:
-    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
