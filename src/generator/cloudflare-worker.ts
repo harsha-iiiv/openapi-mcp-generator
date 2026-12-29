@@ -12,6 +12,7 @@
 import { OpenAPIV3 } from 'openapi-types';
 import { InboundAuthMode, McpToolDefinition } from '../types/index.js';
 import {
+  generatePathAndHeaderSerializationCode,
   generateSchemaValidationCode,
   generateServerUrlResolutionCode,
   generateToolDefinitionMap,
@@ -400,6 +401,7 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 const DEFAULT_BASE_URL = ${JSON.stringify(input.baseUrl)};
+${generatePathAndHeaderSerializationCode()}
 
 /**
  * Expands one query or cookie parameter into name/value pairs following its
@@ -452,10 +454,7 @@ async function executeApiTool(
       const value = args[p.name];
       if (value === undefined || value === null) continue;
       if (p.in === 'path') {
-        pathName = pathName.replace(
-          new RegExp('\\\\{' + p.name + '\\\\}', 'g'),
-          encodeURIComponent(String(value))
-        );
+        pathName = pathName.replaceAll('{' + p.name + '}', serializePathOrHeaderParameter(p, value));
       } else if (p.in === 'query') {
         // OpenAPI style/explode: repeated keys by default, comma-joined with explode: false.
         queryPairs.push(...serializeParameter(p.name, value, p.style, p.explode));
@@ -491,7 +490,10 @@ async function executeApiTool(
 
     const headers: Record<string, string> = { accept: 'application/json' };
     for (const p of def.executionParameters) {
-      if (p.in === 'header' && args[p.name] != null) headers[p.name] = String(args[p.name]);
+      const value = args[p.name];
+      if (p.in === 'header' && value != null) {
+        headers[p.name] = serializePathOrHeaderParameter(p, value);
+      }
     }
     // Cookie parameters share one Cookie header; an apiKey cookie credential is added to it below.
     if (cookiePairs.length > 0) {

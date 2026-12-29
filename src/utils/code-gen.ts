@@ -101,6 +101,55 @@ export function withoutOutputSchemas(tools: McpToolDefinition[]): McpToolDefinit
   return tools.map(({ outputSchema: _outputSchema, ...tool }) => tool);
 }
 
+/** Generates the path and header parameter serializer shared by Node and Workers. */
+export function generatePathAndHeaderSerializationCode(): string {
+  return `
+/** Serializes a primitive, array, or flat object using its OpenAPI style and explode options. */
+function serializePathOrHeaderParameter(
+  parameter: McpToolDefinition['executionParameters'][number],
+  value: unknown
+): string {
+  const { name, in: location, style = 'simple', explode = false } = parameter;
+  const encode = (part: unknown): string => {
+    if (part !== null && typeof part === 'object') {
+      throw new Error(
+        'Parameter "' + name + '" requires primitive array items or object properties for ' + style + ' serialization.'
+      );
+    }
+    const text = String(part);
+    return location === 'path' ? encodeURIComponent(text) : text;
+  };
+  const matrixPair = (key: string, item: string): string =>
+    ';' + key + (item === '' ? '' : '=' + item);
+
+  // Percent-encode path data before inserting the style delimiters.
+  let parts: string[];
+  if (Array.isArray(value)) {
+    parts = value.map(encode);
+  } else if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value).map(
+      ([key, item]): [string, string] => [encode(key), encode(item)]
+    );
+    if (style === 'matrix' && explode) {
+      return entries.map(([key, item]) => matrixPair(key, item)).join('');
+    }
+    parts = entries.map(([key, item]) => key + (explode ? '=' : ',') + item);
+  } else {
+    parts = [encode(value)];
+  }
+
+  if (style === 'label') return '.' + parts.join(explode ? '.' : ',');
+  if (style === 'matrix') {
+    const key = encode(name);
+    return explode
+      ? parts.map((item) => matrixPair(key, item)).join('')
+      : matrixPair(key, parts.join(','));
+  }
+  return parts.join(',');
+}
+`;
+}
+
 /**
  * Generates the list tools handler code
  *

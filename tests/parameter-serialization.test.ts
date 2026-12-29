@@ -1,7 +1,7 @@
 /**
- * Query and cookie parameter serialization (OpenAPI style/explode) in generated
- * servers. A stdio Node server and an in-process Cloudflare Worker call a local
- * upstream that records the raw query string and Cookie header of every request.
+ * OpenAPI parameter serialization in generated servers. A stdio Node server and
+ * an in-process Cloudflare Worker call a local upstream that records the raw
+ * path, query string, and headers of each request.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'node:child_process';
@@ -26,6 +26,7 @@ const tscEntry = path.join(repoRoot, 'node_modules', 'typescript', 'bin', 'tsc')
 interface Seen {
   path: string;
   rawQuery: string;
+  headers: http.IncomingHttpHeaders;
   cookie?: string;
 }
 
@@ -45,6 +46,7 @@ function startUpstream(): Promise<Upstream> {
       requests.push({
         path: q === -1 ? raw : raw.slice(0, q),
         rawQuery: q === -1 ? '' : raw.slice(q + 1),
+        headers: req.headers,
         cookie: req.headers.cookie,
       });
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -64,6 +66,20 @@ function startUpstream(): Promise<Upstream> {
 }
 
 const stringArray = { type: 'array', items: { type: 'string' } } as const;
+const stringObject = { type: 'object', additionalProperties: { type: 'string' } } as const;
+const pathParameters: OpenAPIV3.ParameterObject[] = [
+  { name: 'simple' },
+  { name: 'simpleExploded', style: 'simple', explode: true },
+  { name: 'label', style: 'label' },
+  { name: 'labelExploded', style: 'label', explode: true },
+  { name: 'matrix', style: 'matrix' },
+  { name: 'matrixExploded', style: 'matrix', explode: true },
+].map((parameter) => ({
+  ...parameter,
+  in: 'path',
+  required: true,
+  schema: { oneOf: [{ type: 'string' }, stringArray, stringObject] },
+}));
 
 function serializationSpec(upstream: string): OpenAPIV3.Document {
   return {
@@ -76,6 +92,26 @@ function serializationSpec(upstream: string): OpenAPIV3.Document {
       },
     },
     paths: {
+      ['/path/' + pathParameters.map(({ name }) => `{${name}}`).join('/')]: {
+        get: {
+          operationId: 'pathParameters',
+          parameters: pathParameters,
+          responses: { '200': { description: 'ok' } },
+        },
+      },
+      '/headers': {
+        get: {
+          operationId: 'headerParameters',
+          parameters: [
+            { name: 'X-Exploded', in: 'header', explode: true, schema: stringObject },
+            { name: 'X-List', in: 'header', schema: stringArray },
+            { name: 'X-Exploded-List', in: 'header', explode: true, schema: stringArray },
+            { name: 'X-Enabled', in: 'header', schema: { type: 'boolean' } },
+            { name: 'X-Count', in: 'header', schema: { type: 'integer' } },
+          ],
+          responses: { '200': { description: 'ok' } },
+        },
+      },
       '/object-cookie': {
         get: {
           operationId: 'objectCookie',
@@ -83,7 +119,7 @@ function serializationSpec(upstream: string): OpenAPIV3.Document {
             {
               name: 'prefs_obj',
               in: 'cookie',
-              schema: { type: 'object', additionalProperties: { type: 'string' } },
+              schema: stringObject,
             },
           ],
           responses: { '200': { description: 'ok' } },
@@ -116,6 +152,11 @@ function serializationSpec(upstream: string): OpenAPIV3.Document {
               in: 'query',
               style: 'deepObject',
               explode: true,
+              schema: { type: 'object', properties: { color: { type: 'string' } } },
+            },
+            {
+              name: 'X-Filter',
+              in: 'header',
               schema: { type: 'object', properties: { color: { type: 'string' } } },
             },
             { name: 'session_id', in: 'cookie', schema: { type: 'string' } },
@@ -246,34 +287,25 @@ describe('execution metadata', () => {
       { name: 'spaces', in: 'query', style: 'spaceDelimited' },
       { name: 'q', in: 'query' },
       { name: 'filter', in: 'query', style: 'deepObject', explode: true },
+      { name: 'X-Filter', in: 'header' },
       { name: 'session_id', in: 'cookie' },
       { name: 'prefs', in: 'cookie', explode: false },
     ]);
   });
 
-  it('leaves path and header parameters without serialization hints', () => {
-    const spec: OpenAPIV3.Document = {
-      openapi: '3.0.3',
-      info: { title: 't', version: '1' },
-      paths: {
-        '/a/{id}': {
-          get: {
-            operationId: 'a',
-            parameters: [
-              { name: 'id', in: 'path', required: true, explode: true, schema: stringArray },
-              { name: 'x-trace', in: 'header', schema: { type: 'string' } },
-              { name: 'csv', in: 'query', style: 'form', explode: true, schema: stringArray },
-            ],
-            responses: { '200': { description: 'ok' } },
-          },
-        },
-      },
-    };
-    expect(extractToolsFromApi(spec)[0].executionParameters).toEqual([
-      { name: 'id', in: 'path' },
-      { name: 'x-trace', in: 'header' },
-      { name: 'csv', in: 'query' },
+  it('keeps non-default path and header serialization options', () => {
+    const tools = extractToolsFromApi(serializationSpec('https://api.test'));
+    expect(tools.find((tool) => tool.name === 'pathParameters')?.executionParameters).toEqual([
+      { name: 'simple', in: 'path' },
+      { name: 'simpleExploded', in: 'path', explode: true },
+      { name: 'label', in: 'path', style: 'label' },
+      { name: 'labelExploded', in: 'path', style: 'label', explode: true },
+      { name: 'matrix', in: 'path', style: 'matrix' },
+      { name: 'matrixExploded', in: 'path', style: 'matrix', explode: true },
     ]);
+    expect(
+      tools.find((tool) => tool.name === 'headerParameters')?.executionParameters
+    ).toContainEqual({ name: 'X-Exploded', in: 'header', explode: true });
   });
 });
 
@@ -312,6 +344,93 @@ describe('query parameter serialization', () => {
         filter: { color: 'red' },
       });
       expect(seen.rawQuery, label).toBe('q=hello+world&filter%5Bcolor%5D=red');
+    }
+  });
+});
+
+describe('path parameter serialization', () => {
+  it.each([
+    {
+      shape: 'primitives',
+      value: 'red/blue?size=2 #',
+      segments: [
+        'red%2Fblue%3Fsize%3D2%20%23',
+        'red%2Fblue%3Fsize%3D2%20%23',
+        '.red%2Fblue%3Fsize%3D2%20%23',
+        '.red%2Fblue%3Fsize%3D2%20%23',
+        ';matrix=red%2Fblue%3Fsize%3D2%20%23',
+        ';matrixExploded=red%2Fblue%3Fsize%3D2%20%23',
+      ],
+    },
+    {
+      shape: 'arrays',
+      value: ['red,blue', 'green/yellow'],
+      segments: [
+        'red%2Cblue,green%2Fyellow',
+        'red%2Cblue,green%2Fyellow',
+        '.red%2Cblue,green%2Fyellow',
+        '.red%2Cblue.green%2Fyellow',
+        ';matrix=red%2Cblue,green%2Fyellow',
+        ';matrixExploded=red%2Cblue;matrixExploded=green%2Fyellow',
+      ],
+    },
+    {
+      shape: 'objects',
+      value: { 'color/type': 'red,blue', size: 'large' },
+      segments: [
+        'color%2Ftype,red%2Cblue,size,large',
+        'color%2Ftype=red%2Cblue,size=large',
+        '.color%2Ftype,red%2Cblue,size,large',
+        '.color%2Ftype=red%2Cblue.size=large',
+        ';matrix=color%2Ftype,red%2Cblue,size,large',
+        ';color%2Ftype=red%2Cblue;size=large',
+      ],
+    },
+  ])('serializes $shape with simple, label, and matrix styles', async ({ value, segments }) => {
+    const args = Object.fromEntries(pathParameters.map(({ name }) => [name, value]));
+    for (const { label, call } of targets) {
+      const seen = await lastRequest(call, label, 'pathParameters', args);
+      expect.soft(seen.path, label).toBe('/path/' + segments.join('/'));
+    }
+  });
+});
+
+describe('header parameter serialization', () => {
+  it('serializes an object header using the default simple style', async () => {
+    for (const { label, call } of targets) {
+      const seen = await lastRequest(call, label, 'listItems', { 'X-Filter': { color: 'red' } });
+      expect.soft(seen.headers['x-filter'], label).toBe('color,red');
+    }
+  });
+
+  it('serializes exploded objects, arrays, and primitives as simple headers', async () => {
+    for (const { label, call } of targets) {
+      const seen = await lastRequest(call, label, 'headerParameters', {
+        'X-Exploded': { color: 'red', size: 'large' },
+        'X-List': ['red', 'green'],
+        'X-Exploded-List': ['red', 'green'],
+        'X-Enabled': false,
+        'X-Count': 0,
+      });
+      expect.soft(seen.headers, label).toMatchObject({
+        'x-exploded': 'color=red,size=large',
+        'x-list': 'red,green',
+        'x-exploded-list': 'red,green',
+        'x-enabled': 'false',
+        'x-count': '0',
+      });
+    }
+  });
+
+  it('returns a tool error for nested objects before calling the upstream', async () => {
+    for (const { label, call } of targets) {
+      const before = upstream.requests.length;
+      const result = await call('listItems', { 'X-Filter': { color: 'red', nested: { x: 1 } } });
+      expect.soft(result.isError, label).toBe(true);
+      expect
+        .soft(result.content[0].text, label)
+        .toContain('Parameter "X-Filter" requires primitive');
+      expect.soft(upstream.requests.length, label).toBe(before);
     }
   });
 });

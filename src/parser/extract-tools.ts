@@ -379,18 +379,17 @@ export function extractToolsFromApi(
 }
 
 /**
- * Execution metadata for one parameter. Query and cookie parameters keep their
- * OpenAPI `style` and `explode` only when they differ from the defaults (style
- * form, explode true for form and false for every other style), so specs that
- * use the defaults generate the same output as before.
+ * Execution metadata for one parameter. Store serialization options only when
+ * they differ from the OpenAPI defaults for that location and style.
  */
 export function toExecutionParameter(param: OpenAPIV3.ParameterObject): ExecutionParameter {
   const entry: ExecutionParameter = { name: param.name, in: param.in };
-  if (param.in !== 'query' && param.in !== 'cookie') return entry;
-  const style = param.style ?? 'form';
-  const explode = param.explode ?? style === 'form';
-  if (style !== 'form') entry.style = style;
-  if (explode !== (style === 'form')) entry.explode = explode;
+  const defaultStyle = param.in === 'path' || param.in === 'header' ? 'simple' : 'form';
+  const style = param.style ?? defaultStyle;
+  const defaultExplode = style === 'form';
+  const explode = param.explode ?? defaultExplode;
+  if (style !== defaultStyle) entry.style = style;
+  if (explode !== defaultExplode) entry.explode = explode;
   return entry;
 }
 

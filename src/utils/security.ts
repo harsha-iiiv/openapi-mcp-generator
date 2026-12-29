@@ -2,6 +2,7 @@
  * Security handling utilities for OpenAPI to MCP generator
  */
 import { OpenAPIV3 } from 'openapi-types';
+import { generatePathAndHeaderSerializationCode } from './code-gen.js';
 
 /**
  * Get environment variable name for a security scheme
@@ -728,6 +729,7 @@ async function resolveSecurityRequirements(
   // Generate complete execute API tool function
   return `
 ${insecurePreamble}${oauth2TokenAcquisitionCode}${securityResolutionHelpers}
+${generatePathAndHeaderSerializationCode()}
 
 /**
  * Expands one query or cookie parameter into name/value pairs following its
@@ -793,13 +795,13 @@ async function executeApiTool(
         const value = validatedArgs[param.name];
         if (typeof value !== 'undefined' && value !== null) {
             if (param.in === 'path') {
-                urlPath = urlPath.replace(\`{\${param.name}}\`, encodeURIComponent(String(value)));
+                urlPath = urlPath.replaceAll('{' + param.name + '}', serializePathOrHeaderParameter(param, value));
             }
             else if (param.in === 'query') {
                 queryParams[param.name] = value;
             }
             else if (param.in === 'header') {
-                headers[param.name.toLowerCase()] = String(value);
+                headers[param.name.toLowerCase()] = serializePathOrHeaderParameter(param, value);
             }
             else if (param.in === 'cookie') {
                 cookiePairs.push(...serializeParameter(param.name, value, param.style, param.explode));

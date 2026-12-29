@@ -20,9 +20,8 @@ export type TransportType = 'stdio' | 'web' | 'streamable-http' | 'cloudflare-wo
 export type InboundAuthMode = 'none' | 'bearer';
 
 /**
- * How a generated server sends one OpenAPI parameter. `style` and `explode` are
- * set only for query and cookie parameters whose serialization differs from the
- * OpenAPI default (style form, explode true).
+ * How a generated server sends one OpenAPI parameter. `style` and `explode`
+ * are set only when they differ from the defaults for that location and style.
  */
 export interface ExecutionParameter {
   name: string;
@@ -145,11 +144,7 @@ export interface McpToolDefinition {
   pathTemplate: string;
   /** OpenAPI parameter objects for this operation */
   parameters: OpenAPIV3.ParameterObject[];
-  /**
-   * Parameter names and locations for execution. Query and cookie parameters carry
-   * `style` and `explode` only when they differ from the OpenAPI defaults
-   * (style form, explode true).
-   */
+  /** Parameter names, locations, and serialization options for execution. */
   executionParameters: ExecutionParameter[];
   /** Content type for request body, if applicable */
   requestBodyContentType?: string;
