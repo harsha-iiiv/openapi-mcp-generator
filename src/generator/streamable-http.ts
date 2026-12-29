@@ -90,7 +90,7 @@ ${generateNodeInboundAuthMounts(inboundAuth, ['/mcp'])}
   // stateless serving. Every request gets a fresh server, so nothing is shared
   // between clients and the server scales behind any load balancer.
   const mcpHandler = createMcpHandler(() => createServer(), {
-    onerror: (error) => console.error('MCP request error:', error),
+    onerror: () => console.error('MCP request error.'),
   });
   
   // Add a simple health check endpoint

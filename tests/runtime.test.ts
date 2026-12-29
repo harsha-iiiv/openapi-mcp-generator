@@ -6,7 +6,7 @@
  *
  * Run with: npm test
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -40,6 +40,7 @@ interface RecordedRequest {
   headers: http.IncomingHttpHeaders;
   rawBody: string;
   body: unknown;
+  disconnected?: boolean;
 }
 
 interface Upstream {
@@ -62,7 +63,7 @@ function startUpstream(): Promise<Upstream> {
       } catch {
         body = raw;
       }
-      const record = {
+      const record: RecordedRequest = {
         method: req.method ?? 'GET',
         path: url.pathname,
         query: Object.fromEntries(url.searchParams),
@@ -72,7 +73,21 @@ function startUpstream(): Promise<Upstream> {
       };
       requests.push(record);
       const echo = { method: record.method, path: record.path, query: record.query, body };
-      if (url.pathname === '/vendor') {
+      if (url.pathname.startsWith('/slow')) {
+        res.write('partial');
+        const timer = setTimeout(() => res.end(), 5000);
+        res.on('close', () => {
+          clearTimeout(timer);
+          record.disconnected = !res.writableEnded;
+        });
+      } else if (url.pathname.startsWith('/oversized')) {
+        // A chunked response whose character count fits, but byte count exceeds the limit.
+        res.write('é'.repeat(100));
+        res.end('é'.repeat(100));
+      } else if (url.pathname.startsWith('/private/')) {
+        res.writeHead(403);
+        res.end('canary-error-body');
+      } else if (url.pathname === '/vendor') {
         res.writeHead(200, { 'content-type': 'Application/Vnd.Api+JSON; charset=utf-8' });
         res.end(JSON.stringify(echo));
       } else if (url.pathname === '/legacy-json') {
@@ -156,6 +171,10 @@ function featureSpec(upstream: string): OpenAPIV3.Document {
                     id: { type: 'integer', readOnly: true },
                     name: { type: 'string', minLength: 1, example: 'Rex' },
                     age: { type: 'integer', minimum: 0 },
+                    details: {
+                      nullable: true,
+                      allOf: [{ type: 'object', properties: { breed: { type: 'string' } } }],
+                    },
                     owner: {
                       type: 'object',
                       properties: { email: { type: 'string', format: 'email' } },
@@ -182,7 +201,7 @@ interface CallResult {
 
 interface AnyClient {
   label: string;
-  callTool(name: string, args: Record<string, unknown>): Promise<CallResult>;
+  callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<CallResult>;
   listTools(): Promise<{ tools: any[] }>;
   instructions(): string | undefined;
   close(): Promise<void>;
@@ -191,7 +210,14 @@ interface AnyClient {
 function wrap(label: string, client: Client | ModernClient): AnyClient {
   return {
     label,
-    callTool: (name, args) => client.callTool({ name, arguments: args }) as Promise<CallResult>,
+    callTool: (name, args, signal) => {
+      const params = { name, arguments: args };
+      return (
+        client instanceof Client
+          ? client.callTool(params, undefined, { signal })
+          : client.callTool(params, { signal })
+      ) as Promise<CallResult>;
+    },
     listTools: () => client.listTools() as Promise<{ tools: any[] }>,
     instructions: () => client.getInstructions(),
     close: () => client.close(),
@@ -217,7 +243,7 @@ async function connectAll(
   workdir: string,
   name: string,
   spec: OpenAPIV3.Document,
-  options: { args?: string[]; env?: Record<string, string> } = {}
+  options: { args?: string[]; env?: Record<string, string>; onLog?: (data: Buffer) => void } = {}
 ): Promise<AnyClient[]> {
   const specPath = writeSpec(workdir, spec);
   const env = options.env ?? {};
@@ -237,7 +263,9 @@ async function connectAll(
     env: { ...getDefaultEnvironment(), ...env },
   };
   const nodeLegacy = new Client({ name: 'runtime-test', version: '1.0.0' });
-  await nodeLegacy.connect(new StdioClientTransport(stdioParams));
+  const transport = new StdioClientTransport(stdioParams);
+  if (options.onLog) transport.stderr?.on('data', options.onLog);
+  await nodeLegacy.connect(transport);
   const nodeModern = new ModernClient(
     { name: 'runtime-test', version: '1.0.0' },
     { versionNegotiation: { mode: { pin: '2026-07-28' } } }
@@ -331,6 +359,17 @@ describe('input schema fidelity seen by clients', () => {
 
   afterAll(async () => {
     for (const client of clients) await client.close();
+  });
+
+  it('applies nullable only to an explicit local type, preserving allOf constraints', async () => {
+    for (const client of clients) {
+      const args = { requestBody: { name: 'Rex', details: { breed: 'poodle' } } };
+      expect((await client.callTool('createPet', args)).isError, client.label).toBeFalsy();
+      const invalid = await client.callTool('createPet', {
+        requestBody: { name: 'Rex', details: null },
+      });
+      expect(invalid.isError, client.label).toBe(true);
+    }
   });
 
   it('lists integer types, examples and request bodies without readOnly properties', async () => {
@@ -890,6 +929,128 @@ describe('structured output', () => {
         expect(text.isError, client.label).toBe(true);
         expect(textOf(text), client.label).toContain('expected a JSON object response');
       }
+    });
+  });
+});
+
+describe('upstream limits and logging', () => {
+  let clients: AnyClient[] = [];
+  let logs = '';
+
+  beforeAll(async () => {
+    const spec = featureSpec(upstream.url);
+    const responses = { '200': { description: 'ok' } };
+    spec.components = { securitySchemes: {} };
+    for (const name of ['slow', 'oversized']) {
+      spec.components.securitySchemes![name] = {
+        type: 'oauth2',
+        flows: {
+          clientCredentials: { tokenUrl: upstream.url + '/' + name + '/token', scopes: {} },
+        },
+      };
+      spec.paths['/' + name] = { get: { operationId: name, responses } };
+      spec.paths['/protected/' + name] = {
+        get: { operationId: name + 'Token', security: [{ [name]: [] }], responses },
+      };
+    }
+    spec.paths['/private/{id}'] = {
+      post: {
+        operationId: 'privateCall',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+          { name: 'search', in: 'query', schema: { type: 'string' } },
+          { name: 'X-Key', in: 'header', schema: { type: 'string' } },
+        ],
+        requestBody: { content: { 'application/json': { schema: { type: 'string' } } } },
+        responses,
+      },
+    };
+    clients = await connectAll(workdir, 'limits', spec, {
+      env: {
+        MCP_UPSTREAM_TIMEOUT_MS: '1500',
+        MCP_MAX_RESPONSE_BYTES: '256',
+        OAUTH_CLIENT_ID_SLOW: 'canary-id',
+        OAUTH_CLIENT_SECRET_SLOW: 'canary-secret',
+        OAUTH_CLIENT_ID_OVERSIZED: 'canary-id',
+        OAUTH_CLIENT_SECRET_OVERSIZED: 'canary-secret',
+        SLOW_CLIENT_ID: 'canary-id',
+        SLOW_CLIENT_SECRET: 'canary-secret',
+        OVERSIZED_CLIENT_ID: 'canary-id',
+        OVERSIZED_CLIENT_SECRET: 'canary-secret',
+      },
+      onLog: (chunk) => {
+        logs += chunk.toString();
+      },
+    });
+  }, 120_000);
+
+  afterAll(async () => {
+    for (const client of clients) await client.close();
+  });
+
+  it.each([
+    ['slow', 'timed out'],
+    ['slowToken', 'timed out'],
+    ['oversized', 'size limit'],
+    ['oversizedToken', 'size limit'],
+  ])('bounds %s while independent calls still succeed', async (tool, message) => {
+    const before = upstream.requests.length;
+    await Promise.all(
+      clients.map(async (client) => {
+        const [failure, success] = await Promise.all([
+          client.callTool(tool, {}),
+          client.callTool('getPet', { petId: 42 }),
+        ]);
+        expect(failure.isError, client.label).toBe(true);
+        expect(textOf(failure), client.label).toContain(message);
+        expect(success.isError, client.label).toBeFalsy();
+      })
+    );
+    const records = upstream.requests.slice(before);
+    expect(records.some((r) => r.path.startsWith('/protected'))).toBe(false);
+    if (tool.startsWith('slow')) {
+      await vi.waitFor(() =>
+        expect(records.filter((r) => r.disconnected)).toHaveLength(clients.length)
+      );
+    }
+  });
+
+  it('cancels in-flight upstream requests before the deadline', async () => {
+    for (const client of clients.filter((c) => c.label.endsWith('2026-07-28'))) {
+      const controller = new AbortController();
+      const before = upstream.requests.length;
+      const pending = client.callTool('slow', {}, controller.signal).catch(() => undefined);
+      await vi.waitFor(() => expect(upstream.requests[before]?.path, client.label).toBe('/slow'));
+      controller.abort();
+      await vi.waitFor(
+        () => expect(upstream.requests[before].disconnected, client.label).toBe(true),
+        { timeout: 800 }
+      );
+      await pending;
+      expect((await client.callTool('getPet', { petId: 2 })).isError, client.label).toBeFalsy();
+    }
+  });
+
+  it('logs correlated outcomes without URLs, request data, credentials or error bodies', async () => {
+    for (const client of clients) {
+      const result = await client.callTool('privateCall', {
+        id: 'canary-path',
+        search: 'canary-query',
+        'X-Key': 'canary-header',
+        requestBody: 'canary-body',
+      });
+      expect(result.isError, client.label).toBe(true);
+      expect(textOf(result), client.label).toContain('403');
+      expect(textOf(result), client.label).not.toContain('canary');
+    }
+    await vi.waitFor(() => expect(logs).toContain('"tool":"privateCall"'));
+    expect(logs).not.toContain('canary');
+    expect(logs).not.toContain(upstream.url);
+    const entry = logs.split('\n').find((line) => line.includes('"tool":"privateCall"'))!;
+    expect(JSON.parse(entry)).toMatchObject({
+      requestId: expect.stringMatching(/^[\da-f-]{36}$/),
+      durationMs: expect.any(Number),
+      outcome: 'error',
     });
   });
 });

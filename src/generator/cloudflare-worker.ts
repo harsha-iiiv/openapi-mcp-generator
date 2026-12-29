@@ -16,6 +16,7 @@ import {
   generateSchemaValidationCode,
   generateServerUrlResolutionCode,
   generateToolDefinitionMap,
+  generateUpstreamLimitsCode,
   withoutOutputSchemas,
 } from '../utils/code-gen.js';
 import { inactiveHttpSources } from './config-files.js';
@@ -109,9 +110,10 @@ export interface McpToolDefinition {
   inputSchema: any;
   method: string;
   pathTemplate: string;
-  executionParameters: { name: string; in: string; style?: string; explode?: boolean; jsonContent?: boolean }[];
+  executionParameters: { name: string; in: string; style?: string; explode?: boolean; jsonContent?: boolean; argumentName?: string; allowReserved?: boolean }[];
   requestBodyContentType?: string;
   rawJsonBody?: boolean;
+  formEncoding?: Record<string, { style?: string; explode?: boolean; allowReserved?: boolean }>;
   serverUrl?: string;
   securityRequirements: any[];
   tags: string[];
@@ -301,7 +303,10 @@ import {
 } from '@modelcontextprotocol/server';
 import { Validator, type OutputUnit } from '@cfworker/json-schema';
 import { toolDefinitionMap, type McpToolDefinition } from './tools.js';
-import { applyAuth, describeMissingCredentials, requiresCredentials } from './upstream-auth.js';
+import {
+  abortMessage, applyAuth, describeMissingCredentials, readLimitedText, requiresCredentials,
+  upstreamLimits, type UpstreamLimits,
+} from './upstream-auth.js';
 import { PLAYGROUND_FILES, PLAYGROUND_HEADERS } from './playground.js';
 
 const SERVER_NAME = ${JSON.stringify(input.serverName)};
@@ -315,6 +320,8 @@ export interface Env {
   MCP_PLAYGROUND?: string;
   /** Set to "true" to call the API even when its required credentials are missing. */
   MCP_ALLOW_MISSING_CREDENTIALS?: string;
+  MCP_UPSTREAM_TIMEOUT_MS?: string;
+  MCP_MAX_RESPONSE_BYTES?: string;
   /** Secrets are injected at runtime via \`wrangler secret put\`. */
   [key: string]: string | undefined;
 }
@@ -337,7 +344,7 @@ function createServer(env: Env, forwardedHeaders: Record<string, string>): Serve
       annotations: def.annotations,
     })),
   }));
-  server.setRequestHandler('tools/call', async (request): Promise<CallToolResult> => {
+  server.setRequestHandler('tools/call', async (request, ctx): Promise<CallToolResult> => {
     const def = toolDefinitionMap.get(request.params.name);
     if (!def) {
       // An unknown tool is a protocol error (JSON-RPC -32602), not a tool result.
@@ -349,7 +356,7 @@ function createServer(env: Env, forwardedHeaders: Record<string, string>): Serve
     if (validationError) {
       return { isError: true, content: [{ type: 'text', text: validationError }] };
     }
-    return executeApiTool(def, args, env, forwardedHeaders);
+    return executeApiTool(def, args, env, forwardedHeaders, upstreamLimits(env, ctx.mcpReq.signal));
   });
   return server;
 }
@@ -405,40 +412,13 @@ export default {
 const DEFAULT_BASE_URL = ${JSON.stringify(input.baseUrl)};
 ${generateRequestSerializationCode()}
 
-/**
- * Expands one query or cookie parameter into name/value pairs following its
- * OpenAPI style and explode settings. Arrays repeat the name when exploded
- * (tag=red&tag=blue) and are joined by ',', ' ' or '|' otherwise (form,
- * spaceDelimited, pipeDelimited). Objects support form and deepObject.
- */
-function serializeParameter(
-  name: string,
-  value: unknown,
-  style: string = 'form',
-  explode: boolean = style === 'form'
-): [string, string][] {
-  const separator = style === 'spaceDelimited' ? ' ' : style === 'pipeDelimited' ? '|' : ',';
-  if (Array.isArray(value)) {
-    if (explode) return value.map((item): [string, string] => [name, String(item)]);
-    return [[name, value.map(String).join(separator)]];
-  }
-  if (typeof value === 'object' && value !== null) {
-    const entries = Object.entries(value).filter(([, item]) => item !== undefined && item !== null);
-    if (style === 'deepObject') {
-      return entries.map(([key, item]): [string, string] => [name + '[' + key + ']', String(item)]);
-    }
-    if (explode) return entries.map(([key, item]): [string, string] => [key, String(item)]);
-    return [[name, entries.map(([key, item]) => key + separator + String(item)).join(separator)]];
-  }
-  return [[name, String(value)]];
-}
-
 /** Execute one tool by issuing the upstream HTTP request via global fetch. */
 async function executeApiTool(
   def: McpToolDefinition,
   args: Record<string, unknown>,
   env: Env,
-  forwardedHeaders: Record<string, string>
+  forwardedHeaders: Record<string, string>,
+  limits: UpstreamLimits
 ): Promise<CallToolResult> {
   try {
     // Operation and path-item servers win over the configured base URL.
@@ -448,19 +428,22 @@ async function executeApiTool(
     );
     // Substitute path params.
     let pathName = def.pathTemplate;
-    const queryPairs: [string, string][] = [];
+    const queryPairs: [string, string, boolean?][] = [];
     const cookiePairs: [string, string][] = [];
     const headers: Record<string, string> = { accept: 'application/json' };
     let bodyArg: unknown;
 
     for (const p of def.executionParameters) {
-      const value = p.jsonContent ? JSON.stringify(args[p.name]) : args[p.name];
+      const input = args[p.argumentName ?? p.name];
+      const value = p.jsonContent ? JSON.stringify(input) : input;
       if (value === undefined || value === null) continue;
       if (p.in === 'path') {
         pathName = pathName.replaceAll('{' + p.name + '}', serializePathOrHeaderParameter(p, value));
       } else if (p.in === 'query') {
         // OpenAPI style/explode: repeated keys by default, comma-joined with explode: false.
-        queryPairs.push(...serializeParameter(p.name, value, p.style, p.explode));
+        for (const [key, item] of serializeParameter(p.name, value, p.style, p.explode)) {
+          queryPairs.push([key, item, p.allowReserved]);
+        }
       } else if (p.in === 'cookie') {
         cookiePairs.push(...serializeParameter(p.name, value, p.style, p.explode));
       } else if (p.in === 'header') {
@@ -479,7 +462,7 @@ async function executeApiTool(
           {
             type: 'text',
             text:
-              \`Cannot call the upstream API: base URL "\${baseUrl || '(empty)'}" is not absolute. \` +
+              'Cannot call the upstream API: base URL is not absolute. ' +
               \`The OpenAPI spec's server is relative or missing. Set an absolute API_BASE_URL \` +
               \`(e.g. \\\`wrangler secret put API_BASE_URL\\\` or the "vars" entry in wrangler.jsonc), \` +
               \`for example "https://petstore3.swagger.io/api/v3".\`,
@@ -490,7 +473,6 @@ async function executeApiTool(
 
     assertNoDotSegments(pathName);
     const url = new URL(baseUrl + pathName);
-    for (const [name, value] of queryPairs) url.searchParams.append(name, value);
 
     // Cookie parameters share one Cookie header; an apiKey cookie credential is added to it below.
     if (cookiePairs.length > 0) {
@@ -502,12 +484,12 @@ async function executeApiTool(
     let body: string | undefined;
     if (bodyArg !== undefined && def.requestBodyContentType) {
       headers['content-type'] = def.requestBodyContentType;
-      body = serializeRequestBody(bodyArg, def.requestBodyContentType, def.rawJsonBody);
+      body = serializeRequestBody(bodyArg, def);
     }
 
     // Upstream credentials: OR across requirement objects, AND within one (see upstream-auth.ts).
     // Forwarded client headers count as credentials for the schemes they carry.
-    const appliedSchemes = await applyAuth(def.securityRequirements, env, headers, url, forwardedHeaders);
+    const appliedSchemes = await applyAuth(def.securityRequirements, env, headers, url, forwardedHeaders, limits);
     if (
       appliedSchemes === null &&
       requiresCredentials(def.securityRequirements) &&
@@ -531,16 +513,26 @@ async function executeApiTool(
       headers[name] = value;
     }
 
-    const response = await fetch(url.toString(), { method: def.method.toUpperCase(), headers, body });
+    // Auth may set query credentials. Apply those last and never decode their values.
+    const query = queryPairs
+      .filter(([key]) => !url.searchParams.has(key))
+      .map(([key, item, allowReserved]) => encodePair(key, item, allowReserved));
+    if (url.search) query.push(url.search.slice(1));
+    url.search = query.join('&');
+
+    const response = await fetch(url.toString(), {
+      method: def.method.toUpperCase(), headers, body, signal: limits.signal,
+    });
     const contentType = response.headers.get('content-type') ?? '';
-    const text = await response.text();
 
     if (!response.ok) {
+      await response.body?.cancel();
       return {
         isError: true,
-        content: [{ type: 'text', text: \`Upstream API error \${response.status}: \${text}\` }],
+        content: [{ type: 'text', text: \`Upstream API error \${response.status}.\` }],
       };
     }
+    const text = await readLimitedText(response, limits.maxBytes);
     const pretty = JSON_MEDIA_TYPE.test(contentType)
       ? safePrettyJson(text)
       : text;
@@ -582,7 +574,8 @@ async function executeApiTool(
       ...(structuredContent !== undefined && { structuredContent }),
     };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = limits.signal.aborted ? abortMessage(limits) :
+      error instanceof Error ? error.message : String(error);
     return { isError: true, content: [{ type: 'text', text: \`Tool execution failed: \${message}\` }] };
   }
 }
@@ -632,6 +625,35 @@ export const SECURITY_SCHEMES: Record<
 
 /** Worker environment: vars from wrangler.jsonc plus secrets set with \`wrangler secret put\`. */
 export type AuthEnv = Record<string, string | undefined>;
+${generateUpstreamLimitsCode()}
+export { upstreamLimits, abortMessage, type UpstreamLimits };
+
+class ResponseLimitError extends Error {
+  constructor() { super('Upstream response exceeds the configured size limit.'); }
+}
+
+/** Bound actual bytes even if Content-Length is absent or describes compressed data. */
+export async function readLimitedText(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        await reader.cancel();
+        throw new ResponseLimitError();
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 /** One OpenAPI security requirement: scheme name to the OAuth2 scopes it needs. */
 export type SecurityRequirement = Record<string, string[]>;
@@ -653,7 +675,8 @@ async function fetchClientCredentialsToken(
   schemeName: string,
   tokenUrlFromSpec: string | null | undefined,
   scopes: string[],
-  env: AuthEnv
+  env: AuthEnv,
+  limits: UpstreamLimits
 ): Promise<string | null> {
   const upper = envPrefix(schemeName);
   const clientId = env[\`\${upper}_CLIENT_ID\`] ?? env.OAUTH_CLIENT_ID;
@@ -673,6 +696,7 @@ async function fetchClientCredentialsToken(
     if (scope) body.set('scope', scope);
     const response = await fetch(tokenUrl, {
       method: 'POST',
+      signal: limits.signal,
       headers: {
         accept: 'application/json',
         'content-type': 'application/x-www-form-urlencoded',
@@ -680,8 +704,13 @@ async function fetchClientCredentialsToken(
       },
       body: body.toString(),
     });
-    if (!response.ok) return null;
-    const data = (await response.json()) as { access_token?: string; expires_in?: number };
+    if (!response.ok) {
+      await response.body?.cancel();
+      return null;
+    }
+    const data = JSON.parse(await readLimitedText(response, limits.tokenBytes)) as {
+      access_token?: string; expires_in?: number;
+    };
     if (!data.access_token) return null;
     const lifetimeSeconds = typeof data.expires_in === 'number' ? data.expires_in : 3600;
     // Refresh a minute before the token expires.
@@ -690,7 +719,8 @@ async function fetchClientCredentialsToken(
       expiresAt: Date.now() + Math.max(0, lifetimeSeconds - 60) * 1000,
     });
     return data.access_token;
-  } catch {
+  } catch (error) {
+    if (limits.signal.aborted || error instanceof ResponseLimitError) throw error;
     return null;
   }
 }
@@ -699,7 +729,8 @@ async function fetchClientCredentialsToken(
 async function resolveCredential(
   schemeName: string,
   scopes: string[],
-  env: AuthEnv
+  env: AuthEnv,
+  limits: UpstreamLimits
 ): Promise<UpstreamCredential | null> {
   const scheme = SECURITY_SCHEMES[schemeName];
   if (!scheme) return null;
@@ -746,7 +777,7 @@ async function resolveCredential(
     // Only a client credentials flow can fetch a token; implicit, authorization code
     // and password flows need a token obtained elsewhere.
     if (!scheme.clientCredentials) return null;
-    const token = await fetchClientCredentialsToken(schemeName, scheme.tokenUrl, scopes, env);
+    const token = await fetchClientCredentialsToken(schemeName, scheme.tokenUrl, scopes, env, limits);
     if (!token) return null;
     return { location: 'header', name: 'authorization', value: \`Bearer \${token}\` };
   }
@@ -866,7 +897,8 @@ export async function applyAuth(
   env: AuthEnv,
   headers: Record<string, string>,
   url: URL,
-  forwarded: Record<string, string> = {}
+  forwarded: Record<string, string> = {},
+  limits: UpstreamLimits = upstreamLimits(env)
 ): Promise<string[] | null> {
   const requirements = Array.isArray(securityRequirements) ? securityRequirements : [];
   for (const requirement of requirements) {
@@ -879,7 +911,7 @@ export async function applyAuth(
       const credential: UpstreamCredential | null =
         headerName !== undefined && forwarded[headerName] !== undefined
           ? { location: 'header', name: headerName, value: forwarded[headerName] }
-          : await resolveCredential(schemeName, Array.isArray(scopes) ? scopes : [], env);
+          : await resolveCredential(schemeName, Array.isArray(scopes) ? scopes : [], env, limits);
       if (!credential) {
         complete = false;
         break;
@@ -918,6 +950,10 @@ export function generateWranglerConfig(input: CloudflareWorkerGenInput): string 
 export function generateDevVarsExample(input: CloudflareWorkerGenInput): string {
   const lines = [
     '# Local development secrets for `wrangler dev`. Copy to `.dev.vars`.',
+    '#',
+    '# Optional upstream limits for OAuth and the API call.',
+    '# MCP_UPSTREAM_TIMEOUT_MS=30000',
+    '# MCP_MAX_RESPONSE_BYTES=10485760',
     '#',
     '# In production set these with: wrangler secret put <NAME>',
     '# Uncomment the secrets you use and set real values (a "..." placeholder left in place is sent as the credential).',
@@ -1178,6 +1214,9 @@ npm run dev                      # http://localhost:8787/mcp
 ## Configuration
 
 - Non-secret config (e.g. \`API_BASE_URL\`) lives in \`wrangler.jsonc\` under \`vars\`.
+- \`MCP_UPSTREAM_TIMEOUT_MS\` sets a single deadline for OAuth and the API call (default 30000).
+  \`MCP_MAX_RESPONSE_BYTES\` limits each response (default 10485760). OAuth responses also have
+  a 1 MiB ceiling. Set these vars to positive integer strings.
 - Secrets (API keys, tokens, passwords) are set with \`wrangler secret put\` and never committed.
 - A tool whose operation requires credentials that are not configured returns an error naming the
   secrets to set, without calling the API. Set the \`MCP_ALLOW_MISSING_CREDENTIALS\` var to \`"true"\`

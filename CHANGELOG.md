@@ -30,9 +30,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Generated Node and Worker servers share a configurable 30-second deadline across OAuth and API
+  calls, propagate cancellation and limit responses to 10 MiB by default (1 MiB maximum for tokens).
+  Node logs correlated outcomes and both runtimes omit upstream HTTP error bodies from tool errors.
+- URL-encoded forms accept validated object arguments and pre-encoded strings. Query parameters
+  and form fields honor `allowReserved` while protecting field boundaries.
 - Generated `web` and `streamable-http` servers ship the updated playground with the same file
   list and Content Security Policy. The hosted-only OAuth and relay controls are hidden there,
   and the embedded playground grows from about 85 KB to about 183 KB uncompressed (#93).
+
+### Fixed
+
+- Path and header parameters serialize arrays and objects by style and explode settings. Inputs
+  sharing a name across locations or with a request body get distinct MCP arguments.
+- Generated tools ignore reserved header parameters and OpenAPI 3.0 bodies on methods with
+  undefined body semantics. Composed schemas retain their constraints when `nullable` appears
+  without a local type.
+- JSON content parameters, schema-less JSON bodies, vendor JSON responses and legacy `text/json`
+  now use consistent encoding and response handling across both runtimes.
 
 ## [5.0.1] - 2026-10-24
 

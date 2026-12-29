@@ -41,7 +41,7 @@ export function generatePackageJson(
       '@modelcontextprotocol/server': '^2.4.0',
       // JSON Schema 2020-12 validation of tool arguments (no code generation or eval).
       '@cfworker/json-schema': '^4.1.1',
-      axios: '^1.20.0',
+      axios: '^1.23.0',
     },
     devDependencies: {
       '@types/node': '^22.17.2',
@@ -54,8 +54,8 @@ export function generatePackageJson(
   if (includeWebDeps) {
     packageData.dependencies = {
       ...packageData.dependencies,
-      hono: '^4.13.13',
-      '@hono/node-server': '^2.1.5',
+      hono: '^4.13.28',
+      '@hono/node-server': '^2.2.0',
     };
 
     // Add appropriate start script based on transport type

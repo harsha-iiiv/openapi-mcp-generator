@@ -26,6 +26,9 @@ export type InboundAuthMode = 'none' | 'bearer';
 export interface ExecutionParameter {
   name: string;
   in: string;
+  /** Distinct MCP argument name when multiple inputs share a wire name. */
+  argumentName?: string;
+  allowReserved?: boolean;
   style?: string;
   explode?: boolean;
   /** Encode a Parameter Object's JSON content as a single value. */
@@ -157,6 +160,8 @@ export interface McpToolDefinition {
   requestBodyContentType?: string;
   /** A schema-less JSON body accepts serialized JSON text. */
   rawJsonBody?: boolean;
+  /** Encoding settings for schema-backed URL-encoded forms. */
+  formEncoding?: Record<string, Pick<ExecutionParameter, 'style' | 'explode' | 'allowReserved'>>;
   /**
    * Server URL declared on the operation or its path item (variables resolved).
    * Absolute URLs replace the base URL; relative ones resolve against it.

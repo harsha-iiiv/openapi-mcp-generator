@@ -146,9 +146,9 @@ main().catch((error) => {
   // 2025-era initialize handshake. Each connection gets its own server instance.
   try {
     serveStdio(() => createServer(), {
-      onerror: (error) => console.error('MCP stdio error:', error),
+      onerror: () => console.error('MCP stdio error.'),
     });
-    console.error(\`\${SERVER_NAME} MCP Server (v\${SERVER_VERSION}) running on stdio\${API_BASE_URL ? \`, proxying API at \${API_BASE_URL}\` : ''}\`);
+    console.error('MCP server running on stdio.');
   } catch (error) {
     console.error("Error during server startup:", error);
     process.exit(1);
@@ -190,9 +190,10 @@ interface McpToolDefinition {
     inputSchema: any;
     method: string;
     pathTemplate: string;
-    executionParameters: { name: string, in: string, style?: string, explode?: boolean, jsonContent?: boolean }[];
+    executionParameters: { name: string; in: string; style?: string; explode?: boolean; jsonContent?: boolean; argumentName?: string; allowReserved?: boolean }[];
     requestBodyContentType?: string;
     rawJsonBody?: boolean;
+    formEncoding?: Record<string, { style?: string; explode?: boolean; allowReserved?: boolean }>;
     serverUrl?: string;
     securityRequirements: any[];
     tags?: string[];
@@ -208,7 +209,7 @@ export const SERVER_NAME = ${JSON.stringify(serverName)};
 export const SERVER_VERSION = ${JSON.stringify(serverVersion)};${instructionsDecl}
 // Base URL for the API, can be set via environment variable or determined from OpenAPI spec
 export const API_BASE_URL = process.env.API_BASE_URL || ${determinedBaseUrl !== null ? JSON.stringify(determinedBaseUrl) : `''`};
-console.error("API_BASE_URL is set to:", API_BASE_URL);
+
 
 /**
  * Map of tool definitions by name
@@ -247,39 +248,15 @@ ${transportCode}
 }
 ${startupCode}
 
-/**
- * Formats API errors for better readability
- * 
- * @param error Axios error
- * @returns Formatted error message
- */
+function exceedsResponseLimit(error: unknown): boolean {
+  return axios.isAxiosError(error) && error.code === 'ERR_BAD_RESPONSE' &&
+    error.message.includes('maxContentLength');
+}
+
+/** Status codes are safe to report. Upstream bodies and URLs can contain private data. */
 function formatApiError(error: AxiosError): string {
-    let message = 'API request failed.';
-    if (error.response) {
-        message = \`API Error: Status \${error.response.status} (\${error.response.statusText || 'Status text not available'}). \`;
-        const responseData = error.response.data;
-        const MAX_LEN = 200;
-        if (typeof responseData === 'string') { 
-            message += \`Response: \${responseData.substring(0, MAX_LEN)}\${responseData.length > MAX_LEN ? '...' : ''}\`; 
-        }
-        else if (responseData) { 
-            try { 
-                const jsonString = JSON.stringify(responseData); 
-                message += \`Response: \${jsonString.substring(0, MAX_LEN)}\${jsonString.length > MAX_LEN ? '...' : ''}\`; 
-            } catch { 
-                message += 'Response: [Could not serialize data]'; 
-            } 
-        }
-        else { 
-            message += 'No response body received.'; 
-        }
-    } else if (error.request) {
-        message = 'API Network Error: No response received from server.';
-        if (error.code) message += \` (Code: \${error.code})\`;
-    } else { 
-        message += \`API Request Setup Error: \${error.message}\`; 
-    }
-    return message;
+  if (error.response) return 'Upstream API error ' + error.response.status + '.';
+  return error.request ? 'API network error: no response received.' : 'API request setup failed.';
 }
 `;
 }

@@ -22,7 +22,7 @@ npx openapi-mcp-generator --input ./openapi.json --output ./my-mcp
 
 ## ✨ Features
 
-- 🔧 **OpenAPI 3.x Support**: Converts any OpenAPI 3.0 or 3.1 spec into an MCP-compatible server (convert Swagger 2.0 first).
+- 🔧 **OpenAPI 3.x Support**: Generate tools from OpenAPI 3.0 and 3.1 operations. See [supported inputs](#supported-openapi-inputs) for serialization rules and limits. Convert Swagger 2.0 first.
 - 🔁 **Proxy Behavior**: Proxies calls to your original REST API while validating request structure and security.
 - 🔐 **Authentication Support**: API keys, Bearer tokens, Basic auth, and OAuth2 supported via environment variables; calls fail closed when required credentials are missing.
 - 🧪 **JSON Schema Validation**: Arguments are validated against each tool's JSON Schema 2020-12 input schema (no code generation, no `eval`).
@@ -190,12 +190,15 @@ interface McpToolDefinition {
   executionParameters: {
     name: string;
     in: string;
+    argumentName?: string; // MCP alias when the wire name collides
+    allowReserved?: boolean;
     style?: string;
     explode?: boolean;
     jsonContent?: boolean;
   }[];
   requestBodyContentType?: string;
   rawJsonBody?: boolean; // schema-less JSON body accepting serialized text
+  formEncoding?: Record<string, { style?: string; explode?: boolean; allowReserved?: boolean }>;
   serverUrl?: string; // operation or path-item server, variables resolved
   baseUrl?: string; // set by getToolsFromOpenApi: the baseUrl option or root server, else ''
   securityRequirements: OpenAPIV3.SecurityRequirementObject[];
@@ -393,7 +396,7 @@ scheme declares a client credentials flow.
 ## 🧩 Generated tools
 
 - **Input schemas** are JSON Schema 2020-12 mapped from your OpenAPI schemas: `integer`, `format`,
-  `pattern`, enums and `allOf`/`anyOf`/`oneOf` are kept, `nullable` becomes a `null` type, `example`
+  `pattern`, enums and `allOf`/`anyOf`/`oneOf` are kept, `nullable` adds `null` to an explicit local type, `example`
   becomes `examples`, and `readOnly` properties are left out of request inputs.
 - **Validation:** arguments are checked against that schema before any request is sent. Problems come
   back as a tool error the model can fix, for example
@@ -427,6 +430,50 @@ scheme declares a client credentials flow.
   body. Leave it off if your spec does not describe real responses accurately.
 - **Server instructions:** the spec's `info.description` (trimmed, up to 2000 characters) is sent to
   clients as the server instructions.
+
+### Supported OpenAPI inputs
+
+- **Parameter names.** Unique names stay as declared. If locations share a name, the path
+  parameter keeps it, otherwise the first declaration does. Other locations get names such as
+  `query_id` or `header_id`, with `_2`, `_3` as needed. A body takes precedence over a parameter
+  named `requestBody`. The server sends the original wire names. Header parameters named
+  `Accept`, `Content-Type` or `Authorization` are ignored case-insensitively. Use security schemes
+  for credentials.
+- **Parameter values.** Path parameters support `simple`, `label` and `matrix`. Headers use
+  `simple`. Both accept primitives, arrays of primitives and flat objects. For label arrays,
+  `explode: false` produces `.blue,black` and `true` produces `.blue.black`. This follows
+  [RFC 6570 §3.2.5](https://www.rfc-editor.org/rfc/rfc6570#section-3.2.5). The
+  [OpenAPI 3.0.3 example](https://spec.openapis.org/oas/v3.0.3#style-examples) shows dots for both.
+  Whole path segments equal to `.` or `..` are rejected before URL normalization.
+- **Query and cookies.** Both default to `form` with `explode: true`. Queries also support
+  `spaceDelimited`, `pipeDelimited` and flat `deepObject`. Query and form field values with
+  `allowReserved: true` can contain literal characters such as `/`, `?` and `=`. The encoder
+  escapes `&`, `#` and `+` to preserve field boundaries and literal plus signs. For nested data,
+  declare JSON `content` with a schema. Other parameter media types accept strings.
+- **Request bodies.** For OpenAPI 3.0, only POST, PUT and PATCH use `requestBody`. The generator
+  prefers a JSON media type with a schema, then falls back to the first declared media type.
+  An `application/x-www-form-urlencoded` object schema accepts a validated object or an already
+  encoded string. Object fields support primitives, primitive arrays and flat objects with
+  per-field `style`, `explode` and `allowReserved`. Other media types use raw strings.
+  Multipart assembly, per-part headers, binary file streaming and automatic base64 decoding
+  require custom handling.
+- **References.** The generator uses a generic object at recursive or unresolved references.
+  Validation at those points covers only the object type.
+
+### Upstream limits and logs
+
+Set the following positive integer values in the Node environment or as Worker variables.
+Missing or invalid values use the defaults.
+
+| Variable                  | Default  | Scope                                                                        |
+| ------------------------- | -------- | ---------------------------------------------------------------------------- |
+| `MCP_UPSTREAM_TIMEOUT_MS` | 30000    | One deadline across OAuth token acquisition, the API call and response reads |
+| `MCP_MAX_RESPONSE_BYTES`  | 10485760 | Each upstream response, with an additional 1 MiB ceiling for token responses |
+
+MCP cancellation propagated by the transport aborts in-flight requests. Timeout and size failures
+return tool errors. HTTP errors report the status code and omit the upstream error body.
+Node writes a JSON record to stderr with a request ID, tool name, duration in milliseconds and
+outcome. Request URLs, arguments, headers and response bodies stay out of these records.
 
 ---
 

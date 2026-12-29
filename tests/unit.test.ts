@@ -1306,9 +1306,9 @@ describe('cloudflare-worker target', () => {
     expect(auth).toContain('"name": "api_key"');
     expect(auth).toContain('url.searchParams.set');
     // index.ts delegates to the auth module instead of embedding scheme metadata.
-    expect(fileContent(files, 'src/index.ts')).toContain(
-      "import { applyAuth, describeMissingCredentials, requiresCredentials } from './upstream-auth.js'"
-    );
+    const index = fileContent(files, 'src/index.ts');
+    expect(index).toContain("from './upstream-auth.js'");
+    expect(index).toContain('await applyAuth(def.securityRequirements,');
   });
 
   it('emits an oauth2 client-credentials token fetch (with scope forwarding) and dev vars', async () => {

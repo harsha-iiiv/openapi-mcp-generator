@@ -73,7 +73,6 @@ constructor(messageUrl: string, stream: SSEStreamingApi) {
   
   // Set up stream abort handler
   this.stream.onAbort(() => {
-    console.error(\`SSE connection aborted for session \${this._sessionId}\`);
     this.close();
   });
 }
@@ -149,14 +148,14 @@ async handlePostMessage(c: Context): Promise<Response> {
       if (this.onerror) {
         this.onerror(error instanceof Error ? error : new Error(String(error)));
       }
-      console.error('Error parsing message:', error);
+      console.error('Error parsing message.');
       return c.text('Invalid message format', 400);
     }
   } catch (error) {
     if (this.onerror) {
       this.onerror(error instanceof Error ? error : new Error(String(error)));
     }
-    console.error('Error processing request:', error);
+    console.error('Error processing request.');
     return c.text('Error processing message', 400);
   }
 }
@@ -213,7 +212,7 @@ app.get("/sse", (c) => {
     const transport = new SSETransport('/api/messages', stream);
     const sessionId = transport.sessionId;
     
-    console.error(\`New SSE connection established: \${sessionId}\`);
+    console.error('SSE connection established.');
     
     // Store the transport and bind the session to the opening credential
     transports[sessionId] = transport;
@@ -221,27 +220,20 @@ app.get("/sse", (c) => {
     
     // Set up cleanup on transport close
     transport.onclose = () => {
-      console.error(\`SSE connection closed for session \${sessionId}\`);
+      console.error('SSE connection closed.');
       delete transports[sessionId];
       delete principals[sessionId];
     };
     
     // Make the transport available to the MCP server
     try {
-      transport.onmessage = async (message: JSONRPCMessage) => {
-        try {
-          // The server will automatically send a response via the transport 
-          // if the message has an ID (i.e., it's a request, not a notification)
-        } catch (error) {
-          console.error('Error handling MCP message:', error);
-        }
-      };
-      
       // Each SSE connection gets its own server instance (SDK >= 1.26 allows one
       // transport per server).
       await createServer().connect(transport);
-    } catch (error) {
-      console.error(\`Error connecting transport for session \${sessionId}:\`, error);
+    } catch {
+      console.error('Error connecting SSE transport.');
+      await transport.close();
+      return;
     }
     
     // Keep the stream open until aborted

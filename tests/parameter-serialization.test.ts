@@ -25,6 +25,7 @@ const tscEntry = path.join(repoRoot, 'node_modules', 'typescript', 'bin', 'tsc')
 
 interface Seen {
   path: string;
+  body: string;
   rawQuery: string;
   headers: http.IncomingHttpHeaders;
   cookie?: string;
@@ -39,11 +40,13 @@ interface Upstream {
 function startUpstream(): Promise<Upstream> {
   const requests: Seen[] = [];
   const server = http.createServer((req, res) => {
-    req.resume();
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {
       const raw = req.url ?? '/';
       const q = raw.indexOf('?');
       requests.push({
+        body,
         path: q === -1 ? raw : raw.slice(0, q),
         rawQuery: q === -1 ? '' : raw.slice(q + 1),
         headers: req.headers,
@@ -89,9 +92,79 @@ function serializationSpec(upstream: string): OpenAPIV3.Document {
     components: {
       securitySchemes: {
         cookieauth: { type: 'apiKey', in: 'cookie', name: 'api_token' },
+        queryauth: { type: 'apiKey', in: 'query', name: 'key' },
       },
     },
     paths: {
+      '/orders/{id}': {
+        parameters: [{ name: 'id', in: 'query', schema: { type: 'string' } }],
+        post: {
+          operationId: 'saveOrder',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'integer' } },
+            { name: 'id', in: 'header', schema: { type: 'string' } },
+            { name: 'id', in: 'cookie', schema: { type: 'string' } },
+            { name: 'requestBody', in: 'query', schema: { type: 'string' } },
+          ],
+          requestBody: {
+            required: true,
+            content: { 'application/json': { schema: stringObject } },
+          },
+          responses: { '200': { description: 'ok' } },
+        },
+      },
+      '/reserved': {
+        get: {
+          operationId: 'reserved',
+          parameters: [
+            ...['ACCEPT', 'Content-Type', 'authorization'].map((name) => ({
+              name,
+              in: 'header',
+              required: true,
+              schema: { type: 'string' },
+            })),
+            { name: 'link', in: 'query', allowReserved: true, schema: { type: 'string' } },
+            { name: 'plain', in: 'query', schema: { type: 'string' } },
+          ],
+          requestBody: {
+            required: true,
+            content: { 'application/json': { schema: stringObject } },
+          },
+          responses: { '200': { description: 'ok' } },
+        },
+      },
+      '/auth-query': {
+        get: {
+          operationId: 'secureQuery',
+          security: [{ queryauth: [] }],
+          parameters: [{ name: 'filter', in: 'query', allowReserved: true, schema: stringObject }],
+          responses: { '200': { description: 'ok' } },
+        },
+      },
+      '/form': {
+        post: {
+          operationId: 'submitForm',
+          requestBody: {
+            required: true,
+            content: {
+              'application/x-www-form-urlencoded': {
+                schema: {
+                  type: 'object',
+                  required: ['name'],
+                  properties: {
+                    name: { type: 'string' },
+                    colors: stringArray,
+                    ids: stringArray,
+                    link: { type: 'string' },
+                  },
+                },
+                encoding: { ids: { explode: false }, link: { allowReserved: true } },
+              },
+            },
+          },
+          responses: { '200': { description: 'ok' } },
+        },
+      },
       '/filtered': {
         get: {
           operationId: 'filteredItems',
@@ -253,7 +326,11 @@ beforeAll(async () => {
       args: [path.join(nodeDir, 'build', 'index.js')],
       cwd: nodeDir,
       stderr: 'pipe',
-      env: { ...getDefaultEnvironment(), API_KEY_COOKIEAUTH: 'key-123' },
+      env: {
+        ...getDefaultEnvironment(),
+        API_KEY_COOKIEAUTH: 'key-123',
+        API_KEY_QUERYAUTH: 'a/b&c',
+      },
     })
   );
   targets.push({
@@ -283,7 +360,7 @@ beforeAll(async () => {
             params: { name, arguments: args },
           }),
         }),
-        { COOKIEAUTH_API_KEY: 'key-123' }
+        { COOKIEAUTH_API_KEY: 'key-123', QUERYAUTH_API_KEY: 'a/b&c' }
       );
       const text = await res.text();
       const line = text.split('\n').find((l) => l.startsWith('data: '));
@@ -312,6 +389,33 @@ async function lastRequest(
 }
 
 describe('execution metadata', () => {
+  it('reserves original argument names before assigning aliases', () => {
+    const spec = serializationSpec('https://api.test');
+    spec.paths['/orders/{id}']!.post!.parameters!.push({
+      name: 'query_id',
+      in: 'query',
+      schema: { type: 'string' },
+    });
+    const tool = extractToolsFromApi(spec).find((t) => t.name === 'saveOrder');
+    expect(tool?.executionParameters).toContainEqual({
+      name: 'id',
+      in: 'query',
+      argumentName: 'query_id_2',
+    });
+    expect(tool?.executionParameters).toContainEqual({ name: 'query_id', in: 'query' });
+  });
+
+  it('ignores reserved headers and GET bodies in 3.0 and preserves 3.1 body metadata', () => {
+    const spec = serializationSpec('https://api.test');
+    const getTool = () => extractToolsFromApi(spec).find((t) => t.name === 'reserved')!;
+    const tool = getTool();
+    expect(tool.parameters.map((p) => p.name)).toEqual(['link', 'plain']);
+    expect(tool.inputSchema).not.toHaveProperty('properties.requestBody');
+    expect(tool.requestBodyContentType).toBeUndefined();
+    spec.openapi = '3.1.0';
+    expect(getTool().requestBodyContentType).toBe('application/json');
+  });
+
   it('records style and explode only when they differ from the OpenAPI defaults', () => {
     const tool = extractToolsFromApi(serializationSpec('https://api.test')).find(
       (t) => t.name === 'listItems'
@@ -346,6 +450,72 @@ describe('execution metadata', () => {
 });
 
 describe('query parameter serialization', () => {
+  it('keeps parameters sharing wire names and the JSON body independent', async () => {
+    for (const { label, call } of targets) {
+      const seen = await lastRequest(call, label, 'saveOrder', {
+        id: 42,
+        query_id: 'filter',
+        header_id: 'trace',
+        cookie_id: 'session',
+        query_requestBody: 'query',
+        requestBody: { status: 'ok' },
+      });
+      expect(seen.path, label).toBe('/orders/42');
+      expect(seen.rawQuery, label).toBe('id=filter&requestBody=query');
+      expect(seen.headers.id, label).toBe('trace');
+      expect(seen.cookie, label).toBe('id=session');
+      expect(seen.body, label).toBe('{"status":"ok"}');
+      const minimal = await lastRequest(call, label, 'saveOrder', { id: 42, requestBody: {} });
+      expect(minimal.rawQuery, label).toBe('');
+    }
+  });
+
+  it('applies allowReserved per value and keeps query field boundaries intact', async () => {
+    for (const { label, call } of targets) {
+      const seen = await lastRequest(call, label, 'reserved', {
+        link: 'https://host/path?x=1&y=2#tag+',
+        plain: 'a/b',
+        ACCEPT: 'invalid',
+        'Content-Type': 'invalid',
+        authorization: 'invalid',
+        requestBody: { test: 'ignored' },
+      });
+      expect(seen.rawQuery, label).toBe('link=https://host/path?x=1%26y=2%23tag%2B&plain=a%2Fb');
+      expect(seen.headers.accept, label).toBe('application/json');
+      expect(seen.headers.authorization, label).toBeUndefined();
+      expect(seen.headers['content-type'], label).toBeUndefined();
+      expect(seen.body, label).toBe('');
+    }
+  });
+
+  it('keeps query credentials encoded and gives them precedence over exploded fields', async () => {
+    for (const { label, call } of targets) {
+      const seen = await lastRequest(call, label, 'secureQuery', {
+        filter: { key: 'wrong', page: 'a/b' },
+      });
+      expect(seen.rawQuery, label).toBe('page=a/b&key=a%2Fb%26c');
+      expect((await lastRequest(call, label, 'secureQuery', {})).rawQuery, label).toBe(
+        'key=a%2Fb%26c'
+      );
+    }
+  });
+
+  it('validates object forms, honors field encoding, and preserves raw forms', async () => {
+    for (const { label, call } of targets) {
+      const before = upstream.requests.length;
+      expect((await call('submitForm', { requestBody: { name: 42 } })).isError, label).toBe(true);
+      const nested = await call('submitForm', { requestBody: { name: 'a', nested: [{ id: 1 }] } });
+      expect(nested.isError, label).toBe(true);
+      expect(upstream.requests.length, label).toBe(before);
+      const seen = await lastRequest(call, label, 'submitForm', {
+        requestBody: { name: 'a & b', colors: ['red', 'blue'], ids: ['1', '2'], link: 'a/b' },
+      });
+      expect(seen.headers['content-type'], label).toBe('application/x-www-form-urlencoded');
+      expect(seen.body, label).toBe('name=a+%26+b&colors=red&colors=blue&ids=1%2C2&link=a/b');
+      const raw = await lastRequest(call, label, 'submitForm', { requestBody: 'name=raw%20value' });
+      expect(raw.body, label).toBe('name=raw%20value');
+    }
+  });
   it('requires JSON content parameters and sends each as one JSON value', async () => {
     for (const { label, call } of targets) {
       const before = upstream.requests.length;
