@@ -421,7 +421,7 @@ scheme declares a client credentials flow.
   `type: string` always travels as a JSON string.
 - **Structured output:** a JSON response that is an object is also returned as `structuredContent`.
   With `--output-schema`, each tool declares the schema of its lowest 2xx JSON response
-  (including `application/*+json` media types)
+  (including `application/*+json` and `text/json` media types)
   as `outputSchema` (object schemas only, `writeOnly` properties removed) and every response is
   validated against it; a response that does not match becomes a tool error that still shows the raw
   body. Leave it off if your spec does not describe real responses accurately.
@@ -501,7 +501,7 @@ Keep the token in the environment or the generated project's private `.env` file
 
 `--toolguard` is ignored with a warning for the `cloudflare-worker` target and with `--generate-lib`
 (a library build does not start a server). Regenerating with `--force` but without `--toolguard`
-leaves an existing `toolguard.yaml` in place and warns that its allow-list may be outdated.
+preserves an existing `toolguard.yaml`. Node targets also warn that its allow-list may be outdated.
 The generated TypeScript configuration excludes inactive HTTP launchers so you can keep local
 edits and rebuild after disabling Toolguard. The stdio guard runs through `npx`.
 Set `mode: monitor` in `toolguard.yaml` to log and warn without blocking while you try it.

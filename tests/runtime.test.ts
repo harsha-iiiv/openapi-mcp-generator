@@ -75,6 +75,9 @@ function startUpstream(): Promise<Upstream> {
       if (url.pathname === '/vendor') {
         res.writeHead(200, { 'content-type': 'Application/Vnd.Api+JSON; charset=utf-8' });
         res.end(JSON.stringify(echo));
+      } else if (url.pathname === '/legacy-json') {
+        res.writeHead(200, { 'content-type': 'Text/JSON; charset=utf-8' });
+        res.end(JSON.stringify(echo));
       } else if (url.pathname.startsWith('/text')) {
         res.writeHead(200, { 'content-type': 'text/plain' });
         res.end('plain text');
@@ -396,6 +399,9 @@ describe('request body encoding', () => {
   const cases = [
     { name: 'vendorObject', media: 'application/vnd.api+json', value: { x: 1 } },
     { name: 'vendorString', media: 'application/vnd.api+json', value: 'hello' },
+    { name: 'legacyString', media: 'text/json', value: 'hello' },
+    { name: 'legacyObject', media: 'Text/JSON; charset=utf-8', value: { x: 1 } },
+    { name: 'legacySequence', media: 'text/json-seq', value: '\u001e1\n', raw: true },
     { name: 'mixedCase', media: 'Application/JSON', value: 'true' },
     { name: 'rawDocument', media: 'application/json', value: '{"x":1}', noSchema: true, raw: true },
     {
@@ -760,6 +766,9 @@ describe('structured output', () => {
             responses: json(echoSchema, 'application/vnd.api+json'),
           },
         },
+        '/legacy-json': {
+          get: { operationId: 'getLegacyJson', responses: json(echoSchema, 'text/json') },
+        },
         '/mismatch': {
           get: {
             operationId: 'getMismatch',
@@ -841,6 +850,18 @@ describe('structured output', () => {
         expect(byName.getVendor.outputSchema, client.label).toEqual(byName.getObject.outputSchema);
         // Array responses cannot be structured content, so no schema is declared.
         expect(byName.getList.outputSchema, client.label).toBeUndefined();
+      }
+    });
+
+    it('returns text/json objects as structured content with an output schema', async () => {
+      for (const client of clients) {
+        const { tools } = await client.listTools();
+        const tool = tools.find((t) => t.name === 'getLegacyJson');
+        expect.soft(tool?.outputSchema?.type, client.label).toBe('object');
+        const result = await client.callTool('getLegacyJson', {});
+        expect.soft(result.isError ?? false, client.label).toBe(false);
+        expect.soft(result.structuredContent, client.label).toMatchObject({ path: '/legacy-json' });
+        expect.soft(textOf(result), client.label).toContain('"path": "/legacy-json"');
       }
     });
 
