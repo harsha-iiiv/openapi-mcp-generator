@@ -27,6 +27,8 @@
   "exclude": [
     "node_modules",
     "build",
-    "**/*.test.ts"
+    "**/*.test.ts",
+    "src/web-server.ts",
+    "src/start-guarded.ts"
   ]
 }
