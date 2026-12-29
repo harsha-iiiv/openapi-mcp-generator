@@ -18,6 +18,8 @@ jobs:
   build-and-publish:
     needs: verify
     runs-on: ubuntu-latest
+    outputs:
+      website_version: ${{ steps.check_version.outputs.website_version }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -45,10 +47,13 @@ jobs:
           PREV_VERSION=$(git show HEAD^:package.json | grep '"version":' | sed -E 's/.*"version": *"([^"]+)".*/\1/')
           if [ "$CURRENT_VERSION" != "$PREV_VERSION" ]; then
             echo "Version changed from $PREV_VERSION to $CURRENT_VERSION"
-            echo "version_changed=true" >> $GITHUB_OUTPUT
+            echo "version_changed=true" >> "$GITHUB_OUTPUT"
+            if [[ "$CURRENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "website_version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "Version unchanged: $CURRENT_VERSION"
-            echo "version_changed=false" >> $GITHUB_OUTPUT
+            echo "version_changed=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish to npm
@@ -56,3 +61,18 @@ jobs:
         run: npm publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  deploy-website:
+    needs: build-and-publish
+    if: needs.build-and-publish.result == 'success' && needs.build-and-publish.outputs.website_version != ''
+    environment: website-dispatch
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger docs and playground deployment
+        env:
+          GH_TOKEN: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
+          VERSION: ${{ needs.build-and-publish.outputs.website_version }}
+        run: |
+          gh api --method POST repos/harsha-iiiv/mcp-core/actions/workflows/deploy.yml/dispatches \
+            -f ref=main -f "inputs[version]=$VERSION"
