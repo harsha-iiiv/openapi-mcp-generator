@@ -63,18 +63,18 @@
   "devDependencies": {
     "@cfworker/json-schema": "^4.1.1",
     "@cloudflare/workers-types": "^5.20261024.1",
-    "@hono/node-server": "^2.1.5",
+    "@hono/node-server": "^2.2.0",
     "@modelcontextprotocol/client": "^2.4.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@modelcontextprotocol/server": "^2.4.0",
     "@modelcontextprotocol/server-everything": "^2.0.0",
     "@types/node": "^22.17.2",
-    "axios": "^1.20.0",
-    "hono": "^4.13.13",
+    "axios": "^1.23.0",
+    "hono": "^4.13.28",
     "mcp-toolguard-cli": "0.2.0",
     "prettier": "^3.6.2",
-    "rimraf": "^6.0.1",
+    "rimraf": "^6.1.6",
     "typescript": "^6.0.3",
-    "vitest": "^2.1.9"
+    "vitest": "^4.1.12"
   }
 }
