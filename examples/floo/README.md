@@ -57,7 +57,7 @@ the playground.
 access_mode = "public"
 ```
 
-Ask your agent to deploy the generated project on Floo as a Node.js 22 service with:
+Ask your agent to deploy the generated project on Floo using Node.js 22.12 or later with:
 
 - **Build command:** `npm install && npm run build`
 - **Start command:** `node build/index.js --transport=streamable-http`

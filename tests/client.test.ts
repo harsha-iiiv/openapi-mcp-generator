@@ -532,7 +532,99 @@ describe('client: JSON-RPC errors', () => {
   });
 });
 
+describe('playground session lifecycle', () => {
+  it.each(['sse', 'streamable-http'])(
+    'aborts stalled %s notifications and replies',
+    async (transport) => {
+      const client = new McpClient({
+        url: 'https://server.test/mcp',
+        transport,
+        timeoutMs: 500,
+        fetch: async (_url: string, init: RequestInit) =>
+          new Promise<Response>((_, reject) => {
+            init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+          }),
+      });
+      client.messageUrl = 'https://server.test/messages';
+      vi.useFakeTimers();
+      try {
+        const notification = expect(client.notify('notifications/initialized')).rejects.toThrow(
+          'No response'
+        );
+        const reply = expect(client.send({ jsonrpc: '2.0', id: 1, result: {} })).rejects.toThrow(
+          'No response'
+        );
+        await vi.advanceTimersByTimeAsync(500);
+        await Promise.all([notification, reply]);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('invalidates subscription state when a 404 replaces a session', async () => {
+    let session = 0;
+    const onSessionExpired = vi.fn();
+    const client = new McpClient({
+      url: 'https://server.test/mcp',
+      listen: false,
+      onSessionExpired,
+      fetch: async (_url: string, init: RequestInit) => {
+        const body = JSON.parse(String(init.body));
+        if (body.method === 'initialize') {
+          session++;
+          return Response.json(
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                protocolVersion: '2025-11-25',
+                capabilities: { resources: { subscribe: true } },
+                serverInfo: { name: 'test', version: '1' },
+              },
+            },
+            { headers: { 'mcp-session-id': String(session) } }
+          );
+        }
+        if (!body.id) return new Response(null, { status: 202 });
+        if (body.method === 'ping' && session === 1) return new Response(null, { status: 404 });
+        return Response.json({ jsonrpc: '2.0', id: body.id, result: {} });
+      },
+    });
+    await client.connect();
+    await client.subscribeResource('test://example');
+    expect(onSessionExpired).not.toHaveBeenCalled();
+    await client.request('ping');
+    expect(client.sessionId).toBe('2');
+    expect(onSessionExpired).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('GET listen stream reconnects', () => {
+  it('retries network failures and stops at an unsupported GET or disconnect', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetch = vi
+        .fn()
+        .mockRejectedValueOnce(new TypeError('offline'))
+        .mockResolvedValueOnce(new Response(null, { status: 405 }));
+      const client = new McpClient({ url: 'https://server.test/mcp', fetch });
+      client.connected = true;
+      client.openListenStream();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      fetch.mockRejectedValue(new TypeError('offline'));
+      client.openListenStream();
+      await vi.advanceTimersByTimeAsync(1);
+      client.reset();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetch).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // Each stub stream stays open for the given time, then ends as a proxy would end it.
   async function run(lifetimeMs: number, totalMs: number): Promise<number> {
     vi.useFakeTimers();

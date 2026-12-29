@@ -34,7 +34,7 @@ export function generatePackageJson(
       prestart: 'npm run build',
     },
     engines: {
-      node: '>=22',
+      node: includeWebDeps ? '>=22.12.0' : '>=22',
     },
     dependencies: {
       // MCP TypeScript SDK v2: serves MCP 2026-07-28 and 2025-era clients.

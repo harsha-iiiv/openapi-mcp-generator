@@ -49,7 +49,7 @@ npm install -g openapi-mcp-generator
 5.0 generates servers on the MCP TypeScript SDK v2 and supports MCP 2026-07-28 alongside 2025-era clients. Generated projects change, so upgrade deliberately:
 
 1. Commit your generated project, then regenerate with the same flags: `npx openapi-mcp-generator@5 -i ./openapi.json -o ./my-mcp --force`. `--force` overwrites generated files, including your edits.
-2. Use Node.js 22.19 or later to run the generator (generated projects need Node.js 22 or later), then run `npm install`. `@modelcontextprotocol/sdk` is replaced by `@modelcontextprotocol/server` (`^2.4.0`), and `zod`, `json-schema-to-zod`, `dotenv` and `uuid` by `@cfworker/json-schema`.
+2. Use Node.js 22.19 or later to run the generator, then run `npm install`. Generated stdio projects require Node.js 22+ and HTTP projects require 22.12+. `@modelcontextprotocol/sdk` is replaced by `@modelcontextprotocol/server` (`^2.4.0`), and `zod`, `json-schema-to-zod`, `dotenv` and `uuid` by `@cfworker/json-schema`.
 3. Update customized code to import from `@modelcontextprotocol/server` (stdio helpers from `@modelcontextprotocol/server/stdio`).
 4. Streamable HTTP and Worker servers are stateless: no `mcp-session-id`, and `GET` and `DELETE` on `/mcp` return `405`. Tool calls over `POST` are unaffected.
 5. Missing upstream credentials now fail closed with an error naming the variables to set; `MCP_ALLOW_MISSING_CREDENTIALS=true` restores the old behavior.
@@ -337,7 +337,7 @@ A generated `streamable-http` server is a plain Node.js service (listens on `POR
 [Floo](https://getfloo.com/docs/guides/mcp), which runs production web apps for agents with
 secrets/env and logs managed through its MCP server. See
 [`examples/floo`](./examples/floo) for the full walkthrough: generate with
-`--transport=streamable-http --inbound-auth bearer`, deploy the project as a Node.js 22 service
+`--transport=streamable-http --inbound-auth bearer`, deploy the project on Node.js 22.12 or later
 through the Floo MCP server, and set the upstream credential variables and `MCP_AUTH_TOKEN` as
 Floo secrets.
 
@@ -448,7 +448,8 @@ scheme declares a client credentials flow.
 - **Query and cookies.** Both default to `form` with `explode: true`. Queries also support
   `spaceDelimited`, `pipeDelimited` and flat `deepObject`. Query and form field values with
   `allowReserved: true` can contain literal characters such as `/`, `?` and `=`. The encoder
-  escapes `&`, `#` and `+` to preserve field boundaries and literal plus signs. For nested data,
+  escapes `&`, `#` and `+` to preserve field boundaries and literal plus signs. Query, cookie and
+  form serialization skips null entries and empty collections. For nested data,
   declare JSON `content` with a schema. Other parameter media types accept strings.
 - **Request bodies.** For OpenAPI 3.0, only POST, PUT and PATCH use `requestBody`. The generator
   prefers a JSON media type with a schema, then falls back to the first declared media type.
@@ -689,7 +690,7 @@ browser tab.
 
 ## ⚠️ Requirements
 
-- Node.js 22.19 or later to run the generator; generated projects require Node.js 22 or later (Node 20 reached end of life in April 2026)
+- Node.js 22.19+ for the generator, 22+ for generated stdio projects and 22.12+ for SSE and Streamable HTTP projects
 
 ---
 

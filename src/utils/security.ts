@@ -801,7 +801,17 @@ async function executeApiTool(
         requestBodyData = serializeRequestBody(validatedArgs['requestBody'], definition);
         headers['content-type'] = definition.requestBodyContentType;
     }
-${forwardedHeadersCode}${customAuthCall}${builtinAuthGuardOpen}${securityCode}${builtinAuthGuardClose}
+${forwardedHeadersCode}${customAuthCall}
+    // Validate query shapes before requesting credentials. Axios wraps serializer errors.
+    const queryPairs: [string, string, boolean?][] = [];
+    for (const [key, value] of Object.entries(queryParams)) {
+        if (value == null) continue;
+        const param = definition.executionParameters.find((p) => p.in === 'query' && p.name === key);
+        for (const [name, item] of serializeParameter(key, value, param?.style, param?.explode)) {
+            queryPairs.push([name, item, param?.allowReserved]);
+        }
+    }
+${builtinAuthGuardOpen}${securityCode}${builtinAuthGuardClose}
 ${headerPassthroughCode}
     // Prepare the axios request configuration
     const config: AxiosRequestConfig = {
@@ -811,18 +821,11 @@ ${headerPassthroughCode}
       maxContentLength: limits.maxBytes,
       params: queryParams,
       headers: headers,
-      // Serialize query params by their OpenAPI style and explode settings (issue #41):
-      // repeated keys by default, comma-joined with explode: false
-      paramsSerializer: (params: Record<string, any>) => {
-        const search: string[] = [];
-        for (const [key, value] of Object.entries(params)) {
-          if (value === undefined || value === null) continue;
-          const param = definition.executionParameters.find((p) => p.in === 'query' && p.name === key);
-          for (const [name, item] of serializeParameter(key, value, param?.style, param?.explode)) {
-            if (!queryCredentials.has(name)) search.push(encodePair(name, item, param?.allowReserved));
-          }
-        }
+      paramsSerializer: () => {
         // An exploded object can emit a key that belongs to an API credential.
+        const search = queryPairs
+          .filter(([name]) => !queryCredentials.has(name))
+          .map(([name, item, allowReserved]) => encodePair(name, item, allowReserved));
         if (queryCredentials.size) search.push(queryCredentials.toString());
         return search.join('&');
       },${insecureAgentToolConfig}

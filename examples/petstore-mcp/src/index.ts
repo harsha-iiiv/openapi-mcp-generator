@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * MCP Server generated from an OpenAPI specification.
- * Generated on: 2026-12-29T03:09:37.466Z
+ * Generated on: 2026-12-29T03:32:48.416Z
  */
 
 import { existsSync } from 'node:fs';
@@ -979,8 +979,17 @@ function assertNoDotSegments(path: string): void {
   }
 }
 
+function parameterPart(name: string, style: string, part: unknown): string {
+  if (part !== null && typeof part === 'object') {
+    throw new Error(
+      'Parameter "' + name + '" requires primitive array items or object properties for ' + style + ' serialization.'
+    );
+  }
+  return String(part);
+}
+
 /**
- * Expands one query or cookie parameter into name/value pairs following its
+ * Expands one query, cookie or form parameter into name/value pairs following its
  * OpenAPI style and explode settings. Arrays repeat the name when exploded
  * (tag=red&tag=blue) and are joined by ',', ' ' or '|' otherwise (form,
  * spaceDelimited, pipeDelimited). Objects support form and deepObject.
@@ -993,16 +1002,21 @@ function serializeParameter(
 ): [string, string][] {
   const separator = style === 'spaceDelimited' ? ' ' : style === 'pipeDelimited' ? '|' : ',';
   if (Array.isArray(value)) {
-    if (explode) return value.map((item): [string, string] => [name, String(item)]);
-    return [[name, value.map(String).join(separator)]];
+    const items = value.filter(item => item != null).map(item => parameterPart(name, style, item));
+    if (!items.length) return [];
+    if (explode) return items.map((item): [string, string] => [name, item]);
+    return [[name, items.join(separator)]];
   }
   if (typeof value === 'object' && value !== null) {
-    const entries = Object.entries(value).filter(([, item]) => item !== undefined && item !== null);
+    const entries = Object.entries(value)
+      .filter(([, item]) => item != null)
+      .map(([key, item]): [string, string] => [key, parameterPart(name, style, item)]);
+    if (!entries.length) return [];
     if (style === 'deepObject') {
-      return entries.map(([key, item]): [string, string] => [name + '[' + key + ']', String(item)]);
+      return entries.map(([key, item]): [string, string] => [name + '[' + key + ']', item]);
     }
-    if (explode) return entries.map(([key, item]): [string, string] => [key, String(item)]);
-    return [[name, entries.map(([key, item]) => key + separator + String(item)).join(separator)]];
+    if (explode) return entries;
+    return [[name, entries.map(([key, item]) => key + separator + item).join(separator)]];
   }
   return [[name, String(value)]];
 }
@@ -1024,11 +1038,6 @@ function serializeRequestBody(value: unknown, definition: McpToolDefinition): st
     const fields: string[] = [];
     for (const [name, field] of Object.entries(value)) {
       if (field == null) continue;
-      if (typeof field === 'object' && Object.values(field).some(
-        item => item !== null && typeof item === 'object'
-      )) {
-        throw new Error('Form fields require primitive values, primitive arrays or flat objects.');
-      }
       const options = formEncoding[name];
       for (const [key, item] of serializeParameter(name, field, options?.style, options?.explode)) {
         fields.push(encodePair(key, item, options?.allowReserved));
@@ -1056,12 +1065,7 @@ function serializePathOrHeaderParameter(
 ): string {
   const { name, in: location, style = 'simple', explode = false } = parameter;
   const encode = (part: unknown): string => {
-    if (part !== null && typeof part === 'object') {
-      throw new Error(
-        'Parameter "' + name + '" requires primitive array items or object properties for ' + style + ' serialization.'
-      );
-    }
-    const text = String(part);
+    const text = parameterPart(name, style, part);
     return location === 'path' ? encodeURIComponent(text) : text;
   };
   const matrixPair = (key: string, item: string): string =>
@@ -1175,6 +1179,16 @@ async function executeApiTool(
 
     const forwardedHeaders: Record<string, string> = {};
 
+    // Validate query shapes before requesting credentials. Axios wraps serializer errors.
+    const queryPairs: [string, string, boolean?][] = [];
+    for (const [key, value] of Object.entries(queryParams)) {
+        if (value == null) continue;
+        const param = definition.executionParameters.find((p) => p.in === 'query' && p.name === key);
+        for (const [name, item] of serializeParameter(key, value, param?.style, param?.explode)) {
+            queryPairs.push([name, item, param?.allowReserved]);
+        }
+    }
+
     // Apply upstream credentials for this operation's security requirements
     // (OR across requirement objects, AND within one; see resolveSecurityRequirements).
     const securityResolution = await resolveSecurityRequirements(definition.securityRequirements, allSecuritySchemes, forwardedHeaders, limits);
@@ -1202,18 +1216,11 @@ async function executeApiTool(
       maxContentLength: limits.maxBytes,
       params: queryParams,
       headers: headers,
-      // Serialize query params by their OpenAPI style and explode settings (issue #41):
-      // repeated keys by default, comma-joined with explode: false
-      paramsSerializer: (params: Record<string, any>) => {
-        const search: string[] = [];
-        for (const [key, value] of Object.entries(params)) {
-          if (value === undefined || value === null) continue;
-          const param = definition.executionParameters.find((p) => p.in === 'query' && p.name === key);
-          for (const [name, item] of serializeParameter(key, value, param?.style, param?.explode)) {
-            if (!queryCredentials.has(name)) search.push(encodePair(name, item, param?.allowReserved));
-          }
-        }
+      paramsSerializer: () => {
         // An exploded object can emit a key that belongs to an API credential.
+        const search = queryPairs
+          .filter(([name]) => !queryCredentials.has(name))
+          .map(([name, item, allowReserved]) => encodePair(name, item, allowReserved));
         if (queryCredentials.size) search.push(queryCredentials.toString());
         return search.join('&');
       },

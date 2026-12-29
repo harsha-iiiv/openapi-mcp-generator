@@ -173,8 +173,20 @@ function serializationSpec(upstream: string): OpenAPIV3.Document {
               name: 'filter',
               in: 'query',
               required: true,
-              content: { 'application/json': { schema: stringObject } },
+              content: { 'application/json': { schema: { type: 'object' } } },
             },
+          ],
+          responses: { '200': { description: 'ok' } },
+        },
+      },
+      '/collections': {
+        get: {
+          operationId: 'collections',
+          parameters: [
+            { name: 'items', in: 'query', schema: { type: 'array', items: {} } },
+            { name: 'values', in: 'query', explode: false, schema: { type: 'object' } },
+            { name: 'data', in: 'cookie', explode: false, schema: { type: 'array', items: {} } },
+            { name: 'settings', in: 'cookie', schema: { type: 'object' } },
           ],
           responses: { '200': { description: 'ok' } },
         },
@@ -522,11 +534,50 @@ describe('query parameter serialization', () => {
       const missing = await call('filteredItems', {});
       expect(missing.isError, label).toBe(true);
       expect(upstream.requests.length, label).toBe(before);
-      const filter = { color: 'red & blue', size: 'large' };
+      const filter = { color: 'red & blue', size: 'large', nested: [{ id: 1 }] };
       const seen = await lastRequest(call, label, 'filteredItems', { filter });
       expect([...new URLSearchParams(seen.rawQuery)], label).toEqual([
         ['filter', JSON.stringify(filter)],
       ]);
+    }
+  });
+
+  it.each([
+    ['collections', { items: [{ x: 1 }] }],
+    ['collections', { values: { x: [1] } }],
+    ['collections', { data: [{ x: 1 }] }],
+    ['collections', { settings: { x: { id: 1 } } }],
+    ['listItems', { filter: { nested: { id: 1 } } }],
+  ] as const)(
+    'rejects nested style parameters for %s %j before sending a request',
+    async (name, args) => {
+      for (const { label, call } of targets) {
+        const before = upstream.requests.length;
+        const result = await call(name, args);
+        expect(result.isError, label).toBe(true);
+        expect(result.content[0].text, label).toContain('requires primitive');
+        expect(upstream.requests.length, label).toBe(before);
+      }
+    }
+  );
+
+  it('omits empty collections and null entries while preserving a single empty item', async () => {
+    for (const { label, call } of targets) {
+      const empty = await lastRequest(call, label, 'listItems', { tag: [], ids: [], prefs: [] });
+      expect(empty.rawQuery, label).toBe('');
+      expect(empty.cookie, label).toBeUndefined();
+      const mixed = await lastRequest(call, label, 'collections', {
+        items: [null, '', false],
+        values: { a: null },
+        data: [null, ''],
+        settings: { a: null },
+      });
+      expect(mixed.rawQuery, label).toBe('items=&items=false');
+      expect(mixed.cookie, label).toBe('data=');
+      const form = await lastRequest(call, label, 'submitForm', {
+        requestBody: { name: '', colors: [], ids: [] },
+      });
+      expect(form.body, label).toBe('name=');
     }
   });
 

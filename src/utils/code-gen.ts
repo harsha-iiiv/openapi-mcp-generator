@@ -142,8 +142,17 @@ function assertNoDotSegments(path: string): void {
   }
 }
 
+function parameterPart(name: string, style: string, part: unknown): string {
+  if (part !== null && typeof part === 'object') {
+    throw new Error(
+      'Parameter "' + name + '" requires primitive array items or object properties for ' + style + ' serialization.'
+    );
+  }
+  return String(part);
+}
+
 /**
- * Expands one query or cookie parameter into name/value pairs following its
+ * Expands one query, cookie or form parameter into name/value pairs following its
  * OpenAPI style and explode settings. Arrays repeat the name when exploded
  * (tag=red&tag=blue) and are joined by ',', ' ' or '|' otherwise (form,
  * spaceDelimited, pipeDelimited). Objects support form and deepObject.
@@ -156,16 +165,21 @@ function serializeParameter(
 ): [string, string][] {
   const separator = style === 'spaceDelimited' ? ' ' : style === 'pipeDelimited' ? '|' : ',';
   if (Array.isArray(value)) {
-    if (explode) return value.map((item): [string, string] => [name, String(item)]);
-    return [[name, value.map(String).join(separator)]];
+    const items = value.filter(item => item != null).map(item => parameterPart(name, style, item));
+    if (!items.length) return [];
+    if (explode) return items.map((item): [string, string] => [name, item]);
+    return [[name, items.join(separator)]];
   }
   if (typeof value === 'object' && value !== null) {
-    const entries = Object.entries(value).filter(([, item]) => item !== undefined && item !== null);
+    const entries = Object.entries(value)
+      .filter(([, item]) => item != null)
+      .map(([key, item]): [string, string] => [key, parameterPart(name, style, item)]);
+    if (!entries.length) return [];
     if (style === 'deepObject') {
-      return entries.map(([key, item]): [string, string] => [name + '[' + key + ']', String(item)]);
+      return entries.map(([key, item]): [string, string] => [name + '[' + key + ']', item]);
     }
-    if (explode) return entries.map(([key, item]): [string, string] => [key, String(item)]);
-    return [[name, entries.map(([key, item]) => key + separator + String(item)).join(separator)]];
+    if (explode) return entries;
+    return [[name, entries.map(([key, item]) => key + separator + item).join(separator)]];
   }
   return [[name, String(value)]];
 }
@@ -187,11 +201,6 @@ function serializeRequestBody(value: unknown, definition: McpToolDefinition): st
     const fields: string[] = [];
     for (const [name, field] of Object.entries(value)) {
       if (field == null) continue;
-      if (typeof field === 'object' && Object.values(field).some(
-        item => item !== null && typeof item === 'object'
-      )) {
-        throw new Error('Form fields require primitive values, primitive arrays or flat objects.');
-      }
       const options = formEncoding[name];
       for (const [key, item] of serializeParameter(name, field, options?.style, options?.explode)) {
         fields.push(encodePair(key, item, options?.allowReserved));
@@ -219,12 +228,7 @@ function serializePathOrHeaderParameter(
 ): string {
   const { name, in: location, style = 'simple', explode = false } = parameter;
   const encode = (part: unknown): string => {
-    if (part !== null && typeof part === 'object') {
-      throw new Error(
-        'Parameter "' + name + '" requires primitive array items or object properties for ' + style + ' serialization.'
-      );
-    }
-    const text = String(part);
+    const text = parameterPart(name, style, part);
     return location === 'path' ? encodeURIComponent(text) : text;
   };
   const matrixPair = (key: string, item: string): string =>

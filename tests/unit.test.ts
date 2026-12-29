@@ -1429,7 +1429,7 @@ describe('generated package.json', () => {
     expect(rootPackageJson.engines.node).toBe('>=22.19.0');
     for (const transport of ['stdio', 'web', 'streamable-http']) {
       const pkg = manifest(transport);
-      expect(pkg.engines.node).toBe('>=22');
+      expect(pkg.engines.node).toBe(transport === 'stdio' ? '>=22' : '>=22.12.0');
       expect(pkg.devDependencies['@types/node']).toMatch(/^\^22\./);
     }
   });

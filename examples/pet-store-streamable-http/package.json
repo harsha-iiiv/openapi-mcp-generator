@@ -17,7 +17,7 @@
     "start:http": "node build/index.js --transport=streamable-http"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12.0"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",

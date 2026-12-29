@@ -391,7 +391,8 @@ function defaultCapabilities({ roots, onServerRequest }) {
  *   relayUrl (forward every request through a relay), hints ('generated' | 'hosted'),
  *   roots (array answered to roots/list), onServerRequest (async (request, { signal })
  *   => result, for sampling/createMessage, elicitation/create, roots/list),
- *   onNotification (message => void), capabilities (override the declared ones),
+ *   onNotification (message => void), onSessionExpired (called before reconnecting),
+ *   capabilities (override the declared ones),
  *   listen (open the optional GET stream for server messages; default true),
  *   clientInfo, timeoutMs, onTraffic, fetch.
  */
@@ -416,6 +417,7 @@ export class McpClient {
     this.roots = Array.isArray(options.roots) ? options.roots.slice() : null;
     this.onServerRequest = options.onServerRequest || null;
     this.onNotification = options.onNotification || (() => {});
+    this.onSessionExpired = options.onSessionExpired;
     this.capabilities =
       options.capabilities ||
       defaultCapabilities({ roots: this.roots, onServerRequest: this.onServerRequest });
@@ -621,6 +623,7 @@ export class McpClient {
         this.transport === 'streamable-http' &&
         this.sessionId
       ) {
+        this.onSessionExpired?.();
         await this.connect();
         return this.request(method, params, { ...options, retried: true });
       }
@@ -646,8 +649,10 @@ export class McpClient {
   async close() {
     if (this.transport === 'streamable-http' && this.sessionId) {
       try {
-        const res = await this.httpRequest(this.url, { method: 'DELETE' });
-        await res.body?.cancel?.().catch?.(() => {});
+        await this.withTimeout(async (signal) => {
+          const res = await this.httpRequest(this.url, { method: 'DELETE', signal });
+          await res.body?.cancel?.().catch?.(() => {});
+        });
       } catch {
         // ignore
       }
@@ -855,22 +860,39 @@ export class McpClient {
     this.notify('notifications/cancelled', { requestId: message.id, reason }).catch(() => {});
   }
 
+  /** Bound HTTP operations that have no pending JSON-RPC response timer. */
+  async withTimeout(operation) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      return await operation(controller.signal);
+    } catch (error) {
+      if (controller.signal.aborted) throw this.timeoutError();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** Sends a notification or a response (no reply expected). */
   async send(message) {
     this.emit('out', message);
-    if (this.transport === 'sse') return this.postSse(message);
-    const res = await this.httpRequest(this.url, {
-      method: 'POST',
-      body: JSON.stringify(message),
-      extraHeaders: {
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-      },
+    return this.withTimeout(async (signal) => {
+      if (this.transport === 'sse') return this.postSse(message, signal);
+      const res = await this.httpRequest(this.url, {
+        method: 'POST',
+        body: JSON.stringify(message),
+        extraHeaders: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        signal,
+      });
+      const sessionId = res.headers.get('mcp-session-id');
+      if (sessionId) this.sessionId = sessionId;
+      if (!res.ok) await this.failFromResponse(res);
+      await res.body?.cancel?.().catch?.(() => {});
     });
-    const sessionId = res.headers.get('mcp-session-id');
-    if (sessionId) this.sessionId = sessionId;
-    if (!res.ok) await this.failFromResponse(res);
-    await res.body?.cancel?.().catch?.(() => {});
   }
 
   /** Turns a failure while reading a successful response body into a readable message. */
@@ -1056,31 +1078,28 @@ export class McpClient {
   async openListenStream(attempt = 0) {
     const controller = new AbortController();
     this.listenAbort = controller;
-    let res;
+    let openedAt;
     try {
-      res = await this.httpRequest(this.url, {
+      const res = await this.httpRequest(this.url, {
         method: 'GET',
         extraHeaders: { accept: 'text/event-stream' },
         signal: controller.signal,
       });
-    } catch {
-      return;
-    }
-    const type = res.headers.get('content-type') || '';
-    if (!res.ok || !type.includes('text/event-stream')) {
-      await res.body?.cancel?.().catch?.(() => {});
-      return;
-    }
-    const openedAt = Date.now();
-    try {
+      const type = res.headers.get('content-type') || '';
+      if (!res.ok || !type.includes('text/event-stream')) {
+        await res.body?.cancel?.().catch?.(() => {});
+        return;
+      }
+      openedAt = Date.now();
       await this.pumpSse(res, { status: res.status });
-    } catch {
-      // aborted on disconnect, or the stream broke
+    } catch (error) {
+      if (controller.signal.aborted || error?.name === 'AbortError') return;
+      // Connection failures and broken streams share the bounded retry budget.
     }
     // Proxies and load balancers close idle streams (Cloudflare after about 100 s), so a
     // stream that stayed open a while starts a fresh retry budget. Streams that close at
     // once keep counting, and the client gives up after LISTEN_MAX_RETRIES of those.
-    const retry = Date.now() - openedAt >= LISTEN_STABLE_MS ? 0 : attempt;
+    const retry = openedAt !== undefined && Date.now() - openedAt >= LISTEN_STABLE_MS ? 0 : attempt;
     if (this.connected && this.listenAbort === controller && retry < LISTEN_MAX_RETRIES) {
       await new Promise((r) => setTimeout(r, 1000 * (retry + 1)));
       if (this.connected && this.listenAbort === controller) this.openListenStream(retry + 1);
