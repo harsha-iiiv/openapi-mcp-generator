@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.1.0] - 2026-12-28
+
 ### Added
+
+- **`--toolguard`** (opt-in). The generated project also gets a `toolguard.yaml` and a
+  `start:guarded` script that run the server behind [mcp-toolguard](https://github.com/harsha-iiiv/mcp-toolguard),
+  a local MCP security proxy. The policy is built from the generated tools: only those tools are
+  allowed, calls that can change data (every tool that is not read-only) need human approval, and
+  destructive tools are listed for an optional deny. Works for `stdio`, `web` and `streamable-http`;
+  ignored with a warning for `cloudflare-worker`. Guarded HTTP projects install Toolguard and pass credentials in memory.
 
 - **Universal playground.** The hosted playground at https://mcp.pidata.tech/playground/ connects
   to any remote MCP server from the browser with nothing to install: custom headers, a bearer
@@ -23,9 +32,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Generated SSE and Streamable HTTP projects require Node.js 22.12 or later for `@hono/node-server`.
+- Generated Node and Worker servers share a configurable 30-second deadline across OAuth and API
+  calls, propagate cancellation and limit responses to 10 MiB by default (1 MiB maximum for tokens).
+  Node logs correlated outcomes and both runtimes omit upstream HTTP error bodies from tool errors.
+- URL-encoded forms accept validated object arguments and pre-encoded strings. Query parameters
+  and form fields honor `allowReserved` while protecting field boundaries.
 - Generated `web` and `streamable-http` servers ship the updated playground with the same file
   list and Content Security Policy. The hosted-only OAuth and relay controls are hidden there,
   and the embedded playground grows from about 85 KB to about 183 KB uncompressed (#93).
+
+### Fixed
+
+- The playground clears session-specific controls on disconnect, prompts before sharing links
+  that may contain credentials and preserves nullable inputs and empty-string choices.
+- Generated servers escape spec-derived strings in TypeScript and reject path values that would
+  resolve to a different endpoint through dot-segment normalization.
+- Path and header parameters serialize arrays and objects by style and explode settings. Inputs
+  sharing a name across locations or with a request body get distinct MCP arguments.
+- Generated tools ignore reserved header parameters and OpenAPI 3.0 bodies on methods with
+  undefined body semantics. Composed schemas retain their constraints when `nullable` appears
+  without a local type.
+- JSON content parameters, schema-less JSON bodies, vendor JSON responses and legacy `text/json`
+  now use consistent encoding and response handling across both runtimes.
 
 ## [5.0.1] - 2026-10-24
 

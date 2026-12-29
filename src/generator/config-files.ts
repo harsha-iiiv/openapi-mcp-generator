@@ -1,13 +1,26 @@
 /**
  * Generator for configuration files for MCP servers
  */
+import type { TransportType } from '../types/index.js';
+
+/** Regeneration can leave edited HTTP sources whose dependencies are no longer installed. */
+export function inactiveHttpSources(transport: TransportType, withHttpGuard = false): string[] {
+  const excluded: string[] = [];
+  if (transport !== 'web') excluded.push('src/web-server.ts');
+  if (transport !== 'streamable-http') excluded.push('src/streamable-http.ts');
+  if (!withHttpGuard) excluded.push('src/start-guarded.ts');
+  return excluded;
+}
 
 /**
  * Generates the content of tsconfig.json for the MCP server
  *
  * @returns JSON string for tsconfig.json
  */
-export function generateTsconfigJson(): string {
+export function generateTsconfigJson(
+  transport: TransportType = 'stdio',
+  withHttpGuard = false
+): string {
   const tsconfigData = {
     compilerOptions: {
       esModuleInterop: true,
@@ -31,7 +44,12 @@ export function generateTsconfigJson(): string {
       types: ['node'],
     },
     include: ['src/**/*'],
-    exclude: ['node_modules', 'build', '**/*.test.ts'],
+    exclude: [
+      'node_modules',
+      'build',
+      '**/*.test.ts',
+      ...inactiveHttpSources(transport, withHttpGuard),
+    ],
   };
 
   return JSON.stringify(tsconfigData, null, 2);

@@ -392,7 +392,7 @@ function setupConnectForm() {
         rel: 'noopener noreferrer',
         text: 'openapi-mcp-generator',
       }),
-      '. Credentials stay in this tab and go only to the server (or the relay, if you turn it on).'
+      '. Use the authentication fields for credentials. Shared links include the full server URL.'
     );
     const examples = $('examples');
     examples.hidden = false;
@@ -626,10 +626,22 @@ function showConnectError(error) {
   box.hidden = false;
 }
 
+function mayContainCredentials(endpoint) {
+  const url = new URL(endpoint);
+  return Boolean(url.username || url.password || url.search || url.hash);
+}
+
 function updateShareUrl() {
   if (!hosted()) return;
   const params = new URLSearchParams(location.search);
-  params.set('url', $('url').value.trim());
+  const endpoint = $('url').value.trim();
+  if (mayContainCredentials(endpoint)) {
+    params.delete('url');
+    localStorage.removeItem('mcp-playground-url');
+  } else {
+    params.set('url', endpoint);
+    localStorage.setItem('mcp-playground-url', endpoint);
+  }
   const transport = transportValue();
   if (transport !== 'auto') params.set('transport', transport);
   else params.delete('transport');
@@ -639,12 +651,20 @@ function updateShareUrl() {
 }
 
 function shareLink() {
+  const endpoint = $('url').value.trim();
+  if (
+    mayContainCredentials(endpoint) &&
+    !window.confirm(
+      'The full server URL may include credentials or private parameters. Copy it into a shareable link?'
+    )
+  )
+    return;
   const params = new URLSearchParams();
-  params.set('url', $('url').value.trim());
+  params.set('url', endpoint);
   const transport = transportValue();
   if (transport !== 'auto') params.set('transport', transport);
   if (relayUrl()) params.set('relay', '1');
-  return `${location.origin}${location.pathname}?${params}`;
+  copy(`${location.origin}${location.pathname}?${params}`, 'Link copied');
 }
 
 async function connect() {
@@ -654,13 +674,12 @@ async function connect() {
   const mode = authMode();
 
   if (hosted()) {
-    if (!/^https?:\/\//i.test($('url').value.trim())) {
+    if (!/^https?:\/\//i.test($('url').value.trim()) || !URL.canParse($('url').value.trim())) {
       showConnectError(
         new Error('Enter the full server URL, starting with https:// (or http://localhost).')
       );
       return;
     }
-    localStorage.setItem('mcp-playground-url', $('url').value.trim());
     updateShareUrl();
   }
 
@@ -701,6 +720,15 @@ async function connect() {
     roots: state.roots,
     onServerRequest: handleServerRequest,
     onNotification: handleNotification,
+    onSessionExpired: () => {
+      if (client !== state.client) return;
+      state.subscriptions.clear();
+      const toggle = $('resource-subscription');
+      if (toggle) {
+        toggle.setAttribute('aria-pressed', 'false');
+        toggle.textContent = 'Subscribe';
+      }
+    },
     clientInfo: { name: 'mcp-playground', title: 'MCP Playground', version: VERSION },
     onTraffic: addTraffic,
   });
@@ -781,6 +809,12 @@ async function disconnect() {
   state.subscriptions.clear();
   state.selectedResource = null;
   state.selectedPrompt = null;
+  $('resource-detail').replaceChildren(
+    h('div', { class: 'empty' }, h('p', { text: 'Pick a resource or template on the left.' }))
+  );
+  $('prompt-detail').replaceChildren(
+    h('div', { class: 'empty' }, h('p', { text: 'Pick a prompt on the left.' }))
+  );
   state.argsByTool.clear();
   state.resultsByTool.clear();
   $('workspace').hidden = true;
@@ -965,20 +999,18 @@ function deref(schema, root, depth = 0) {
   return schema;
 }
 
-/** Normalizes a property schema: resolves refs and simplifies nullable or const-only unions. */
+/** Keep nullable unions editable as JSON so null and the string "null" stay distinct. */
 function normalizeProp(prop, root) {
   const schema = deref(prop, root);
   const list = schema.oneOf || schema.anyOf;
   if (!Array.isArray(list) || schema.type) return schema;
   const variants = list.map((v) => deref(v, root));
-  const nonNull = variants.filter((v) => !(v.type === 'null' || v.const === null));
   const { oneOf, anyOf, ...rest } = schema;
-  if (nonNull.length === 1)
-    return { ...nonNull[0], ...rest, nullable: nonNull.length < variants.length };
-  if (nonNull.length && nonNull.every((v) => 'const' in v && typeof v.const !== 'object')) {
-    return { ...rest, enum: nonNull.map((v) => v.const), enumNames: nonNull.map((v) => v.title) };
+  if (variants.length === 1) return { ...variants[0], ...rest };
+  if (variants.length && variants.every((v) => 'const' in v && typeof v.const !== 'object')) {
+    return { ...rest, enum: variants.map((v) => v.const), enumNames: variants.map((v) => v.title) };
   }
-  return { ...rest, variants: nonNull };
+  return { ...rest, variants };
 }
 
 function variantLabel(variant, index) {
@@ -1054,6 +1086,7 @@ function primaryType(schema) {
 function fieldKind(schema) {
   if (!schema || typeof schema !== 'object') return 'json';
   if (Array.isArray(schema.variants)) return 'union';
+  if (Array.isArray(schema.type) && schema.type.includes('null')) return 'json';
   if (
     Array.isArray(schema.enum) &&
     schema.enum.length > 0 &&
@@ -1258,7 +1291,8 @@ function buildFields(rootSchema, saved) {
 }
 
 function setFieldValue(field, value) {
-  if (value === undefined || value === null) return;
+  if (value === undefined) return;
+  if (value === null && field.kind !== 'json' && field.kind !== 'union') return;
   if (field.kind === 'list')
     field.input.value = Array.isArray(value) ? value.join('\n') : String(value);
   else if (field.kind === 'json' || field.kind === 'union')
@@ -1619,7 +1653,8 @@ function completingInput({ id, ref, argName, context, placeholder, value = '' })
     placeholder,
   });
   input.value = value;
-  if (!state.client?.serverCapabilities?.completions) return { input, list: null };
+  const client = state.client;
+  if (!client?.serverCapabilities?.completions) return { input, list: null };
   const listId = `complete-${++datalistSeq}`;
   const list = h('datalist', { id: listId });
   input.setAttribute('list', listId);
@@ -1628,9 +1663,10 @@ function completingInput({ id, ref, argName, context, placeholder, value = '' })
   const ask = () => {
     clearTimeout(timer);
     timer = setTimeout(async () => {
+      if (client !== state.client || !input.isConnected) return;
       const mine = ++seq;
       try {
-        const completion = await state.client.complete(
+        const completion = await client.complete(
           ref,
           { name: argName, value: input.value },
           context()
@@ -1778,15 +1814,18 @@ function selectResource(kind, entry) {
     if (caps.subscribe) {
       const subscribed = state.subscriptions.has(entry.uri);
       const toggle = h('button', {
+        id: 'resource-subscription',
         type: 'button',
         class: 'btn ghost small',
         'aria-pressed': String(subscribed),
         text: subscribed ? 'Subscribed' : 'Subscribe',
         onclick: async () => {
+          const client = state.client;
           const on = state.subscriptions.has(entry.uri);
           try {
-            if (on) await state.client.unsubscribeResource(entry.uri);
-            else await state.client.subscribeResource(entry.uri);
+            if (on) await client.unsubscribeResource(entry.uri);
+            else await client.subscribeResource(entry.uri);
+            if (client !== state.client) return;
             if (on) state.subscriptions.delete(entry.uri);
             else state.subscriptions.add(entry.uri);
             toggle.setAttribute('aria-pressed', String(!on));
@@ -2318,21 +2357,27 @@ function renderElicitation(item, body, actions, button) {
           .map((l) => l.firstChild)
           .filter((b) => b.checked)
           .map((b) => b.value);
+        if (!picked.length && !required.has(name)) return undefined;
         if (prop.minItems !== undefined && picked.length < prop.minItems)
           throw new Error(`Pick at least ${prop.minItems}.`);
         if (prop.maxItems !== undefined && picked.length > prop.maxItems)
           throw new Error(`Pick at most ${prop.maxItems}.`);
-        return picked.length || required.has(name) ? picked : undefined;
+        return picked;
       };
     } else if (options) {
       control = h(
         'select',
         { id },
         h('option', { value: '', text: required.has(name) ? 'Choose…' : '(not set)' }),
-        options.map(([value, text]) => h('option', { value, text }))
+        options.map(([, text], i) =>
+          h('option', { value: String(i), text: text === '' ? '(empty string)' : String(text) })
+        )
       );
-      if (prop.default !== undefined) control.value = prop.default;
-      get = () => control.value || undefined;
+      // Index zero is the placeholder. An empty string can itself be a valid choice.
+      if (prop.default !== undefined) {
+        control.selectedIndex = options.findIndex(([value]) => value === prop.default) + 1;
+      }
+      get = () => options[control.selectedIndex - 1]?.[0];
     } else if (prop.type === 'boolean') {
       control = h('input', { id, type: 'checkbox' });
       control.checked = Boolean(prop.default);
@@ -2756,7 +2801,7 @@ function openClients() {
 function wire() {
   $('btn-disconnect').addEventListener('click', disconnect);
   $('btn-clients').addEventListener('click', openClients);
-  $('btn-share').addEventListener('click', () => copy(shareLink(), 'Link copied (no credentials)'));
+  $('btn-share').addEventListener('click', shareLink);
   $('btn-close-clients').addEventListener('click', () => $('clients').close());
   $('clients').addEventListener('click', (event) => {
     if (event.target === $('clients')) $('clients').close();

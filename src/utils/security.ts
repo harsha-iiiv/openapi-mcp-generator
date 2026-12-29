@@ -2,6 +2,7 @@
  * Security handling utilities for OpenAPI to MCP generator
  */
 import { OpenAPIV3 } from 'openapi-types';
+import { generateRequestSerializationCode, generateUpstreamLimitsCode } from './code-gen.js';
 
 /**
  * Get environment variable name for a security scheme
@@ -151,7 +152,7 @@ declare global {
  * @param requiredScopes Scopes declared by the operation's security requirement
  * @returns Acquired token or null if unable to acquire
  */
-async function acquireOAuth2Token(schemeName: string, scheme: any, requiredScopes: string[] = []): Promise<string | null | undefined> {
+async function acquireOAuth2Token(schemeName: string, scheme: any, requiredScopes: string[], limits: UpstreamLimits): Promise<string | null | undefined> {
     try {
         // Check if we have the necessary credentials (resolved per-scheme at runtime)
         const clientId = ${env('OAUTH_CLIENT_ID')};
@@ -240,6 +241,8 @@ async function acquireOAuth2Token(schemeName: string, scheme: any, requiredScope
         const response = await axios({
             method: 'POST',
             url: tokenUrl,
+            signal: limits.signal,
+            maxContentLength: limits.tokenBytes,
             headers: tokenRequestHeaders,
             data: formData.toString()${insecureAgent}
         });
@@ -255,15 +258,14 @@ async function acquireOAuth2Token(schemeName: string, scheme: any, requiredScope
                 expiresAt: now + (expiresIn * 1000) - 60000 // Expire 1 minute early
             };
             
-            console.error(\`Successfully acquired OAuth2 token for '\${schemeName}' (expires in \${expiresIn} seconds)\`);
             return token;
         } else {
             console.error(\`Failed to acquire OAuth2 token for '\${schemeName}': No access_token in response\`);
             return null;
         }
     } catch (error: unknown) {
-        const errorMessage = error instanceof Error ? error.message : String(error);
-        console.error(\`Error acquiring OAuth2 token for '\${schemeName}':\`, errorMessage);
+        if (limits.signal.aborted || exceedsResponseLimit(error)) throw error;
+        console.error('OAuth2 token request failed.');
         return null;
     }
 }
@@ -412,11 +414,10 @@ const insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
   const securityCode = `
     // Apply upstream credentials for this operation's security requirements
     // (OR across requirement objects, AND within one; see resolveSecurityRequirements).
-    const securityResolution = await resolveSecurityRequirements(definition.securityRequirements, allSecuritySchemes, forwardedHeaders);
+    const securityResolution = await resolveSecurityRequirements(definition.securityRequirements, allSecuritySchemes, forwardedHeaders, limits);
     if (securityResolution.status === 'applied') {
         for (const credential of securityResolution.credentials) {
-            applyUpstreamCredential(credential, headers, queryParams);
-            console.error(\`Applied \${credential.description}\`);
+            applyUpstreamCredential(credential, headers, queryCredentials);
         }
     } else if (securityResolution.status === 'unsatisfied') {
         // Fail closed (issue #82): do not call the API without the credentials it requires,
@@ -425,7 +426,6 @@ const insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
             console.warn(\`Tool '\${toolName}' requires security: \${securityResolution.summary}, but no complete set of credentials is configured. Sending the request without upstream credentials (MCP_ALLOW_MISSING_CREDENTIALS=true).\`);
         } else {
             const message = describeMissingCredentials(toolName, definition.securityRequirements, allSecuritySchemes, ${JSON.stringify(passthroughHintNames)});
-            console.error(message);
             return { isError: true, content: [{ type: 'text', text: message }] };
         }
     }
@@ -441,7 +441,6 @@ interface UpstreamCredential {
     location: 'header' | 'query' | 'cookie';
     name: string;
     value: string;
-    description: string;
 }
 
 /**
@@ -467,7 +466,8 @@ function getSchemeEnv(prefix: string, schemeName: string): string | undefined {
 async function resolveSchemeCredential(
     schemeName: string,
     scheme: any,
-    scopes: string[]
+    scopes: string[],
+    limits: UpstreamLimits
 ): Promise<UpstreamCredential | null> {
     if (!scheme) return null;
 
@@ -482,7 +482,6 @@ async function resolveSchemeCredential(
             location,
             name: location === 'header' ? String(scheme.name).toLowerCase() : String(scheme.name),
             value: apiKey,
-            description: \`API key '\${schemeName}' in \${location} '\${scheme.name}'\`,
         };
     }
 
@@ -497,7 +496,6 @@ async function resolveSchemeCredential(
                 location: 'header',
                 name: 'authorization',
                 value: \`Bearer \${token}\`,
-                description: \`Bearer token for '\${schemeName}'\`,
             };
         }
         if (httpScheme === 'basic') {
@@ -510,7 +508,6 @@ async function resolveSchemeCredential(
                 location: 'header',
                 name: 'authorization',
                 value: \`Basic \${Buffer.from(\`\${username}:\${password}\`).toString('base64')}\`,
-                description: \`Basic authentication for '\${schemeName}'\`,
             };
         }
         return null;
@@ -521,7 +518,7 @@ async function resolveSchemeCredential(
     if (scheme.type === 'oauth2') {
         let token = getSchemeEnv('OAUTH_TOKEN', schemeName);
         if (!token && (scheme.flows?.clientCredentials || scheme.flows?.password)) {
-            token = (await acquireOAuth2Token(schemeName, scheme, scopes)) ?? undefined;
+            token = (await acquireOAuth2Token(schemeName, scheme, scopes, limits)) ?? undefined;
         }
         if (!token) return null;
         return {
@@ -529,7 +526,6 @@ async function resolveSchemeCredential(
             location: 'header',
             name: 'authorization',
             value: \`Bearer \${token}\`,
-            description: \`OAuth2 token for '\${schemeName}'\${scopes.length > 0 ? \` (scopes: \${scopes.join(', ')})\` : ''}\`,
         };
     }
 
@@ -542,7 +538,6 @@ async function resolveSchemeCredential(
             location: 'header',
             name: 'authorization',
             value: \`Bearer \${token}\`,
-            description: \`OpenID Connect token for '\${schemeName}'\`,
         };
     }
 
@@ -587,10 +582,10 @@ function hasConflictingCredentials(credentials: UpstreamCredential[]): boolean {
 function applyUpstreamCredential(
     credential: UpstreamCredential,
     headers: Record<string, string>,
-    queryParams: Record<string, any>
+    queryCredentials: URLSearchParams
 ): void {
     if (credential.location === 'query') {
-        queryParams[credential.name] = credential.value;
+        queryCredentials.set(credential.name, credential.value);
     } else if (credential.location === 'cookie') {
         // Add the cookie, preserving other cookies if they exist
         headers['cookie'] = \`\${credential.name}=\${credential.value}\${headers['cookie'] ? \`; \${headers['cookie']}\` : ''}\`;
@@ -678,7 +673,8 @@ function describeMissingCredentials(
 async function resolveSecurityRequirements(
     requirements: Record<string, string[]>[] | undefined,
     allSecuritySchemes: Record<string, any>,
-    forwarded: Record<string, string> = {}
+    forwarded: Record<string, string>,
+    limits: UpstreamLimits
 ): Promise<SecurityResolution> {
     if (!Array.isArray(requirements) || requirements.length === 0) return { status: 'none' };
     let optional = false;
@@ -699,12 +695,12 @@ async function resolveSecurityRequirements(
                           location: 'header',
                           name: headerName,
                           value: forwarded[headerName],
-                          description: \`forwarded client header '\${headerName}' for '\${schemeName}'\`,
                       }
                     : await resolveSchemeCredential(
                           schemeName,
                           allSecuritySchemes[schemeName],
-                          Array.isArray(scopes) ? scopes : []
+                          Array.isArray(scopes) ? scopes : [],
+                          limits
                       );
             if (!credential) {
                 complete = false;
@@ -727,35 +723,8 @@ async function resolveSecurityRequirements(
 
   // Generate complete execute API tool function
   return `
-${insecurePreamble}${oauth2TokenAcquisitionCode}${securityResolutionHelpers}
-
-/**
- * Expands one query or cookie parameter into name/value pairs following its
- * OpenAPI style and explode settings. Arrays repeat the name when exploded
- * (tag=red&tag=blue) and are joined by ',', ' ' or '|' otherwise (form,
- * spaceDelimited, pipeDelimited). Objects support form and deepObject.
- */
-function serializeParameter(
-    name: string,
-    value: unknown,
-    style: string = 'form',
-    explode: boolean = style === 'form'
-): [string, string][] {
-    const separator = style === 'spaceDelimited' ? ' ' : style === 'pipeDelimited' ? '|' : ',';
-    if (Array.isArray(value)) {
-        if (explode) return value.map((item): [string, string] => [name, String(item)]);
-        return [[name, value.map(String).join(separator)]];
-    }
-    if (typeof value === 'object' && value !== null) {
-        const entries = Object.entries(value).filter(([, item]) => item !== undefined && item !== null);
-        if (style === 'deepObject') {
-            return entries.map(([key, item]): [string, string] => [name + '[' + key + ']', String(item)]);
-        }
-        if (explode) return entries.map(([key, item]): [string, string] => [key, String(item)]);
-        return [[name, entries.map(([key, item]) => key + separator + String(item)).join(separator)]];
-    }
-    return [[name, String(value)]];
-}
+${insecurePreamble}${generateUpstreamLimitsCode()}${oauth2TokenAcquisitionCode}${securityResolutionHelpers}
+${generateRequestSerializationCode()}
 
 /**
  * Executes an API tool with the provided arguments
@@ -770,7 +739,8 @@ async function executeApiTool(
     toolName: string,
     definition: McpToolDefinition,
     toolArgs: JsonObject,
-    allSecuritySchemes: Record<string, any>
+    allSecuritySchemes: Record<string, any>,
+    limits: UpstreamLimits
 ): Promise<CallToolResult> {
   try {
     // Validate arguments against the tool's JSON Schema (no code generation, no eval).
@@ -784,22 +754,24 @@ async function executeApiTool(
     // Prepare URL, query parameters, headers, and request body
     let urlPath = definition.pathTemplate;
     const queryParams: Record<string, any> = {};
+    const queryCredentials = new URLSearchParams();
     const headers: Record<string, string> = { 'Accept': 'application/json' };
-    let requestBodyData: any = undefined;
+    let requestBodyData: string | undefined;
     const cookiePairs: [string, string][] = [];
 
     // Apply parameters to the URL path, query, headers, or cookies
     definition.executionParameters.forEach((param) => {
-        const value = validatedArgs[param.name];
+        const input = validatedArgs[param.argumentName ?? param.name];
+        const value = param.jsonContent ? JSON.stringify(input) : input;
         if (typeof value !== 'undefined' && value !== null) {
             if (param.in === 'path') {
-                urlPath = urlPath.replace(\`{\${param.name}}\`, encodeURIComponent(String(value)));
+                urlPath = urlPath.replaceAll('{' + param.name + '}', serializePathOrHeaderParameter(param, value));
             }
             else if (param.in === 'query') {
                 queryParams[param.name] = value;
             }
             else if (param.in === 'header') {
-                headers[param.name.toLowerCase()] = String(value);
+                headers[param.name.toLowerCase()] = serializePathOrHeaderParameter(param, value);
             }
             else if (param.in === 'cookie') {
                 cookiePairs.push(...serializeParameter(param.name, value, param.style, param.explode));
@@ -816,8 +788,9 @@ async function executeApiTool(
 
     // Ensure all path parameters are resolved
     if (urlPath.includes('{')) {
-        throw new Error(\`Failed to resolve path parameters: \${urlPath}\`);
+        throw new Error('Failed to resolve path parameters.');
     }
+    assertNoDotSegments(urlPath);
     
     // Construct the full URL (operation and path-item servers win over the base URL)
     const baseUrl = resolveOperationBaseUrl(definition.serverUrl, API_BASE_URL);
@@ -825,35 +798,40 @@ async function executeApiTool(
 
     // Handle request body if needed
     if (definition.requestBodyContentType && typeof validatedArgs['requestBody'] !== 'undefined') {
-        requestBodyData = validatedArgs['requestBody'];
+        requestBodyData = serializeRequestBody(validatedArgs['requestBody'], definition);
         headers['content-type'] = definition.requestBodyContentType;
     }
-${forwardedHeadersCode}${customAuthCall}${builtinAuthGuardOpen}${securityCode}${builtinAuthGuardClose}
+${forwardedHeadersCode}${customAuthCall}
+    // Validate query shapes before requesting credentials. Axios wraps serializer errors.
+    const queryPairs: [string, string, boolean?][] = [];
+    for (const [key, value] of Object.entries(queryParams)) {
+        if (value == null) continue;
+        const param = definition.executionParameters.find((p) => p.in === 'query' && p.name === key);
+        for (const [name, item] of serializeParameter(key, value, param?.style, param?.explode)) {
+            queryPairs.push([name, item, param?.allowReserved]);
+        }
+    }
+${builtinAuthGuardOpen}${securityCode}${builtinAuthGuardClose}
 ${headerPassthroughCode}
     // Prepare the axios request configuration
     const config: AxiosRequestConfig = {
       method: definition.method.toUpperCase(),
       url: requestUrl,
+      signal: limits.signal,
+      maxContentLength: limits.maxBytes,
       params: queryParams,
       headers: headers,
-      // Serialize query params by their OpenAPI style and explode settings (issue #41):
-      // repeated keys by default, comma-joined with explode: false
-      paramsSerializer: (params: Record<string, any>) => {
-        const search = new URLSearchParams();
-        for (const [key, value] of Object.entries(params)) {
-          if (value === undefined || value === null) continue;
-          const param = definition.executionParameters.find((p) => p.in === 'query' && p.name === key);
-          for (const [name, item] of serializeParameter(key, value, param?.style, param?.explode)) {
-            search.append(name, item);
-          }
-        }
-        return search.toString();
+      paramsSerializer: () => {
+        // An exploded object can emit a key that belongs to an API credential.
+        const search = queryPairs
+          .filter(([name]) => !queryCredentials.has(name))
+          .map(([name, item, allowReserved]) => encodePair(name, item, allowReserved));
+        if (queryCredentials.size) search.push(queryCredentials.toString());
+        return search.join('&');
       },${insecureAgentToolConfig}
-      ...(requestBodyData !== undefined && { data: requestBodyData }),
+      // The body is already encoded. Axios otherwise reinterprets strings and JSON sequences.
+      ...(requestBodyData !== undefined && { data: requestBodyData, transformRequest: [] }),
     };
-
-    // Log request info to stderr (doesn't affect MCP output)
-    console.error(\`Executing tool "\${toolName}": \${config.method} \${config.url}\`);
 
     // Execute the request
     const response = await axios(config);
@@ -864,7 +842,7 @@ ${headerPassthroughCode}
     const contentType = String(response.headers['content-type'] ?? '').toLowerCase();
     
     // Handle JSON responses
-    if (contentType.includes('application/json') && typeof response.data === 'object' && response.data !== null) {
+    if (JSON_MEDIA_TYPE.test(contentType) && typeof response.data === 'object' && response.data !== null) {
          try { 
              responseText = JSON.stringify(response.data, null, 2); 
          } catch (e) { 
@@ -888,7 +866,7 @@ ${headerPassthroughCode}
 
     // A JSON object response is also returned as structuredContent (text unchanged).
     const structuredContent =
-        contentType.includes('application/json') &&
+        JSON_MEDIA_TYPE.test(contentType) &&
         typeof response.data === 'object' && response.data !== null && !Array.isArray(response.data)
             ? (response.data as Record<string, unknown>)
             : undefined;
@@ -916,7 +894,11 @@ ${headerPassthroughCode}
     let errorMessage: string;
     
     // Format Axios errors specially
-    if (axios.isAxiosError(error)) { 
+    if (limits.signal.aborted) {
+        errorMessage = abortMessage(limits);
+    } else if (exceedsResponseLimit(error)) {
+        errorMessage = 'Upstream response exceeds the configured size limit.';
+    } else if (axios.isAxiosError(error)) {
         errorMessage = formatApiError(error); 
     }
     // Handle standard errors
@@ -927,9 +909,6 @@ ${headerPassthroughCode}
     else { 
         errorMessage = 'Unexpected error: ' + String(error); 
     }
-    
-    // Log error to stderr
-    console.error(\`Error during execution of tool '\${toolName}':\`, errorMessage);
     
     // Return the error to the client as a tool error so the model knows the call failed
     return { isError: true, content: [{ type: "text", text: errorMessage }] };

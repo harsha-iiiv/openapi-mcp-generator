@@ -6,7 +6,7 @@
  *
  * Run with: npm test
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -38,7 +38,9 @@ interface RecordedRequest {
   path: string;
   query: Record<string, string>;
   headers: http.IncomingHttpHeaders;
+  rawBody: string;
   body: unknown;
+  disconnected?: boolean;
 }
 
 interface Upstream {
@@ -61,16 +63,37 @@ function startUpstream(): Promise<Upstream> {
       } catch {
         body = raw;
       }
-      const record = {
+      const record: RecordedRequest = {
         method: req.method ?? 'GET',
         path: url.pathname,
         query: Object.fromEntries(url.searchParams),
         headers: req.headers,
+        rawBody: raw,
         body,
       };
       requests.push(record);
       const echo = { method: record.method, path: record.path, query: record.query, body };
-      if (url.pathname.startsWith('/text')) {
+      if (url.pathname.startsWith('/slow')) {
+        res.write('partial');
+        const timer = setTimeout(() => res.end(), 5000);
+        res.on('close', () => {
+          clearTimeout(timer);
+          record.disconnected = !res.writableEnded;
+        });
+      } else if (url.pathname.startsWith('/oversized')) {
+        // A chunked response whose character count fits, but byte count exceeds the limit.
+        res.write('é'.repeat(100));
+        res.end('é'.repeat(100));
+      } else if (url.pathname.startsWith('/private/')) {
+        res.writeHead(403);
+        res.end('canary-error-body');
+      } else if (url.pathname === '/vendor') {
+        res.writeHead(200, { 'content-type': 'Application/Vnd.Api+JSON; charset=utf-8' });
+        res.end(JSON.stringify(echo));
+      } else if (url.pathname === '/legacy-json') {
+        res.writeHead(200, { 'content-type': 'Text/JSON; charset=utf-8' });
+        res.end(JSON.stringify(echo));
+      } else if (url.pathname.startsWith('/text')) {
         res.writeHead(200, { 'content-type': 'text/plain' });
         res.end('plain text');
       } else if (url.pathname.startsWith('/list')) {
@@ -148,6 +171,10 @@ function featureSpec(upstream: string): OpenAPIV3.Document {
                     id: { type: 'integer', readOnly: true },
                     name: { type: 'string', minLength: 1, example: 'Rex' },
                     age: { type: 'integer', minimum: 0 },
+                    details: {
+                      nullable: true,
+                      allOf: [{ type: 'object', properties: { breed: { type: 'string' } } }],
+                    },
                     owner: {
                       type: 'object',
                       properties: { email: { type: 'string', format: 'email' } },
@@ -174,7 +201,7 @@ interface CallResult {
 
 interface AnyClient {
   label: string;
-  callTool(name: string, args: Record<string, unknown>): Promise<CallResult>;
+  callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<CallResult>;
   listTools(): Promise<{ tools: any[] }>;
   instructions(): string | undefined;
   close(): Promise<void>;
@@ -183,7 +210,14 @@ interface AnyClient {
 function wrap(label: string, client: Client | ModernClient): AnyClient {
   return {
     label,
-    callTool: (name, args) => client.callTool({ name, arguments: args }) as Promise<CallResult>,
+    callTool: (name, args, signal) => {
+      const params = { name, arguments: args };
+      return (
+        client instanceof Client
+          ? client.callTool(params, undefined, { signal })
+          : client.callTool(params, { signal })
+      ) as Promise<CallResult>;
+    },
     listTools: () => client.listTools() as Promise<{ tools: any[] }>,
     instructions: () => client.getInstructions(),
     close: () => client.close(),
@@ -209,7 +243,11 @@ async function connectAll(
   workdir: string,
   name: string,
   spec: OpenAPIV3.Document,
-  options: { args?: string[]; env?: Record<string, string> } = {}
+  options: {
+    args?: string[];
+    env?: Record<string, string>;
+    onLog?: (label: string, data: Buffer) => void;
+  } = {}
 ): Promise<AnyClient[]> {
   const specPath = writeSpec(workdir, spec);
   const env = options.env ?? {};
@@ -229,12 +267,16 @@ async function connectAll(
     env: { ...getDefaultEnvironment(), ...env },
   };
   const nodeLegacy = new Client({ name: 'runtime-test', version: '1.0.0' });
-  await nodeLegacy.connect(new StdioClientTransport(stdioParams));
+  const transport = new StdioClientTransport(stdioParams);
+  transport.stderr?.on('data', (data) => options.onLog?.('node/2025', data));
+  await nodeLegacy.connect(transport);
   const nodeModern = new ModernClient(
     { name: 'runtime-test', version: '1.0.0' },
     { versionNegotiation: { mode: { pin: '2026-07-28' } } }
   );
-  await nodeModern.connect(new ModernStdioTransport(stdioParams));
+  const modernTransport = new ModernStdioTransport(stdioParams);
+  modernTransport.stderr?.on('data', (data) => options.onLog?.('node/2026-07-28', data));
+  await nodeModern.connect(modernTransport);
 
   const workerDir = path.join(workdir, `${name}-worker`);
   generate(specPath, workerDir, ['--transport', 'cloudflare-worker', ...(options.args ?? [])]);
@@ -325,6 +367,17 @@ describe('input schema fidelity seen by clients', () => {
     for (const client of clients) await client.close();
   });
 
+  it('applies nullable only to an explicit local type, preserving allOf constraints', async () => {
+    for (const client of clients) {
+      const args = { requestBody: { name: 'Rex', details: { breed: 'poodle' } } };
+      expect((await client.callTool('createPet', args)).isError, client.label).toBeFalsy();
+      const invalid = await client.callTool('createPet', {
+        requestBody: { name: 'Rex', details: null },
+      });
+      expect(invalid.isError, client.label).toBe(true);
+    }
+  });
+
   it('lists integer types, examples and request bodies without readOnly properties', async () => {
     for (const client of clients) {
       const { tools } = await client.listTools();
@@ -383,6 +436,71 @@ describe('input schema fidelity seen by clients', () => {
       const outOfRange = await client.callTool('getPet', { petId: 1, limit: 0 });
       expect(outOfRange.isError, client.label).toBe(true);
       expect(textOf(outOfRange), client.label).toContain('/limit:');
+    }
+  });
+});
+
+describe('request body encoding', () => {
+  const cases = [
+    { name: 'vendorObject', media: 'application/vnd.api+json', value: { x: 1 } },
+    { name: 'vendorString', media: 'application/vnd.api+json', value: 'hello' },
+    { name: 'legacyString', media: 'text/json', value: 'hello' },
+    { name: 'legacyObject', media: 'Text/JSON; charset=utf-8', value: { x: 1 } },
+    { name: 'legacySequence', media: 'text/json-seq', value: '\u001e1\n', raw: true },
+    { name: 'mixedCase', media: 'Application/JSON', value: 'true' },
+    { name: 'rawDocument', media: 'application/json', value: '{"x":1}', noSchema: true, raw: true },
+    {
+      name: 'rawVendor',
+      media: 'application/vnd.api+json',
+      value: '[1,2]',
+      noSchema: true,
+      raw: true,
+    },
+    { name: 'rawText', media: 'application/json', value: 'hello', noSchema: true },
+    { name: 'typedText', media: 'application/json', value: '{"x":1}' },
+    { name: 'vendorBoolean', media: 'application/problem+json', value: false },
+    { name: 'parameterized', media: 'application/json; charset=utf-8', value: 42 },
+    { name: 'sequence', media: 'Application/JSON-SEQ', value: '\u001e1\n', raw: true },
+    { name: 'lowerSequence', media: 'application/json-seq', value: '\u001e1\n', raw: true },
+    { name: 'ndjson', media: 'application/x-ndjson', value: '1\n2\n', raw: true },
+  ];
+  let clients: AnyClient[] = [];
+
+  beforeAll(async () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.3',
+      info: { title: 'Request media types', version: '1' },
+      servers: [{ url: upstream.url }],
+      paths: {},
+    };
+    for (const { name, media, value, noSchema } of cases) {
+      const schema: OpenAPIV3.SchemaObject =
+        typeof value === 'object'
+          ? { type: 'object' }
+          : { type: typeof value as 'string' | 'number' | 'boolean' };
+      spec.paths['/' + name] = {
+        post: {
+          operationId: name,
+          requestBody: { required: true, content: { [media]: noSchema ? {} : { schema } } },
+          responses: { '200': { description: 'ok' } },
+        },
+      };
+    }
+    clients = await connectAll(workdir, 'media', spec);
+  }, 120_000);
+
+  afterAll(async () => {
+    for (const client of clients) await client.close();
+  });
+
+  it.each(cases)('sends the expected bytes for $name', async ({ name, media, value, raw }) => {
+    for (const client of clients) {
+      const before = upstream.requests.length;
+      const result = await client.callTool(name, { requestBody: value });
+      expect(result.isError ?? false, client.label).toBe(false);
+      const seen = upstream.requests[before];
+      expect(seen.headers['content-type'], client.label).toBe(media);
+      expect(seen.rawBody, client.label).toBe(raw ? value : JSON.stringify(value));
     }
   });
 });
@@ -671,8 +789,8 @@ describe('structured output', () => {
       secret: { type: 'string', writeOnly: true },
     },
   };
-  const json = (schema: object) => ({
-    '200': { description: 'ok', content: { 'application/json': { schema } } },
+  const json = (schema: object, media = 'application/json') => ({
+    '200': { description: 'ok', content: { [media]: { schema } } },
   });
   const outputSpec = (): OpenAPIV3.Document =>
     ({
@@ -686,6 +804,15 @@ describe('structured output', () => {
             parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
             responses: json({ ...echoSchema, required: ['method', 'path', 'secret'] }),
           },
+        },
+        '/vendor': {
+          get: {
+            operationId: 'getVendor',
+            responses: json(echoSchema, 'application/vnd.api+json'),
+          },
+        },
+        '/legacy-json': {
+          get: { operationId: 'getLegacyJson', responses: json(echoSchema, 'text/json') },
         },
         '/mismatch': {
           get: {
@@ -765,8 +892,21 @@ describe('structured output', () => {
           },
         });
         expect(byName.getMismatch.outputSchema, client.label).toBeDefined();
+        expect(byName.getVendor.outputSchema, client.label).toEqual(byName.getObject.outputSchema);
         // Array responses cannot be structured content, so no schema is declared.
         expect(byName.getList.outputSchema, client.label).toBeUndefined();
+      }
+    });
+
+    it('returns text/json objects as structured content with an output schema', async () => {
+      for (const client of clients) {
+        const { tools } = await client.listTools();
+        const tool = tools.find((t) => t.name === 'getLegacyJson');
+        expect.soft(tool?.outputSchema?.type, client.label).toBe('object');
+        const result = await client.callTool('getLegacyJson', {});
+        expect.soft(result.isError ?? false, client.label).toBe(false);
+        expect.soft(result.structuredContent, client.label).toMatchObject({ path: '/legacy-json' });
+        expect.soft(textOf(result), client.label).toContain('"path": "/legacy-json"');
       }
     });
 
@@ -775,6 +915,11 @@ describe('structured output', () => {
         const ok = await client.callTool('getObject', { id: 'b2' });
         expect(ok.isError ?? false, client.label).toBe(false);
         expect(ok.structuredContent, client.label).toMatchObject({ path: '/objects/b2' });
+
+        const vendor = await client.callTool('getVendor', {});
+        expect(vendor.isError ?? false, client.label).toBe(false);
+        expect(vendor.structuredContent, client.label).toMatchObject({ path: '/vendor' });
+        expect(textOf(vendor), client.label).toContain('"path": "/vendor"');
 
         const mismatch = await client.callTool('getMismatch', {});
         expect(mismatch.isError, client.label).toBe(true);
@@ -791,5 +936,141 @@ describe('structured output', () => {
         expect(textOf(text), client.label).toContain('expected a JSON object response');
       }
     });
+  });
+});
+
+describe('upstream limits and logging', () => {
+  let clients: AnyClient[] = [];
+  const logs = new Map<string, string>();
+
+  beforeAll(async () => {
+    const spec = featureSpec(upstream.url);
+    const responses = { '200': { description: 'ok' } };
+    spec.components = { securitySchemes: {} };
+    for (const name of ['slow', 'oversized']) {
+      spec.components.securitySchemes![name] = {
+        type: 'oauth2',
+        flows: {
+          clientCredentials: { tokenUrl: upstream.url + '/' + name + '/token', scopes: {} },
+        },
+      };
+      spec.paths['/' + name] = { get: { operationId: name, responses } };
+      spec.paths['/protected/' + name] = {
+        get: { operationId: name + 'Token', security: [{ [name]: [] }], responses },
+      };
+    }
+    spec.paths['/private/{id}'] = {
+      post: {
+        operationId: 'privateCall',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+          { name: 'search', in: 'query', schema: { type: 'string' } },
+          { name: 'X-Key', in: 'header', schema: { type: 'string' } },
+        ],
+        requestBody: { content: { 'application/json': { schema: { type: 'string' } } } },
+        responses,
+      },
+    };
+    clients = await connectAll(workdir, 'limits', spec, {
+      env: {
+        MCP_UPSTREAM_TIMEOUT_MS: '1500',
+        MCP_MAX_RESPONSE_BYTES: '256',
+        OAUTH_CLIENT_ID_SLOW: 'canary-id',
+        OAUTH_CLIENT_SECRET_SLOW: 'canary-secret',
+        OAUTH_CLIENT_ID_OVERSIZED: 'canary-id',
+        OAUTH_CLIENT_SECRET_OVERSIZED: 'canary-secret',
+        SLOW_CLIENT_ID: 'canary-id',
+        SLOW_CLIENT_SECRET: 'canary-secret',
+        OVERSIZED_CLIENT_ID: 'canary-id',
+        OVERSIZED_CLIENT_SECRET: 'canary-secret',
+      },
+      onLog: (label, chunk) => {
+        logs.set(label, (logs.get(label) ?? '') + chunk.toString());
+      },
+    });
+  }, 120_000);
+
+  afterAll(async () => {
+    for (const client of clients) await client.close();
+  });
+
+  it.each([
+    ['slow', 'timed out'],
+    ['slowToken', 'timed out'],
+    ['oversized', 'size limit'],
+    ['oversizedToken', 'size limit'],
+  ])('bounds %s while independent calls still succeed', async (tool, message) => {
+    const before = upstream.requests.length;
+    await Promise.all(
+      clients.map(async (client) => {
+        const [failure, success] = await Promise.all([
+          client.callTool(tool, {}),
+          client.callTool('getPet', { petId: 42 }),
+        ]);
+        expect(failure.isError, client.label).toBe(true);
+        expect(textOf(failure), client.label).toContain(message);
+        expect(success.isError, client.label).toBeFalsy();
+      })
+    );
+    const records = upstream.requests.slice(before);
+    expect(records.some((r) => r.path.startsWith('/protected'))).toBe(false);
+    if (tool.startsWith('slow')) {
+      await vi.waitFor(() =>
+        expect(records.filter((r) => r.disconnected)).toHaveLength(clients.length)
+      );
+    }
+  });
+
+  it('cancels in-flight upstream requests before the deadline', async () => {
+    for (const client of clients.filter((c) => c.label.endsWith('2026-07-28'))) {
+      const controller = new AbortController();
+      const before = upstream.requests.length;
+      const pending = client.callTool('slow', {}, controller.signal).catch(() => undefined);
+      await vi.waitFor(() => expect(upstream.requests[before]?.path, client.label).toBe('/slow'));
+      controller.abort();
+      await vi.waitFor(
+        () => expect(upstream.requests[before].disconnected, client.label).toBe(true),
+        { timeout: 800 }
+      );
+      await pending;
+      expect((await client.callTool('getPet', { petId: 2 })).isError, client.label).toBeFalsy();
+    }
+  });
+
+  it('redacts HTTP failures on all targets and correlates both Node stderr streams', async () => {
+    for (const client of clients) {
+      const worker = client.label.startsWith('worker/');
+      const errors = worker ? vi.spyOn(console, 'error') : undefined;
+      try {
+        const result = await client.callTool('privateCall', {
+          id: 'canary-path',
+          search: 'canary-query',
+          'X-Key': 'canary-header',
+          requestBody: 'canary-body',
+        });
+        expect(result.isError, client.label).toBe(true);
+        expect(textOf(result), client.label).toContain('403');
+        expect(textOf(result), client.label).not.toContain('canary');
+        if (errors) {
+          // Workers return the HTTP status without writing an error to the console.
+          expect(errors, client.label).not.toHaveBeenCalled();
+          continue;
+        }
+        await vi.waitFor(() =>
+          expect(logs.get(client.label), client.label).toContain('"tool":"privateCall"')
+        );
+        const output = logs.get(client.label)!;
+        expect(output, client.label).not.toContain('canary');
+        expect(output, client.label).not.toContain(upstream.url);
+        const entry = output.split('\n').find((line) => line.includes('"tool":"privateCall"'))!;
+        expect(JSON.parse(entry), client.label).toMatchObject({
+          requestId: expect.stringMatching(/^[\da-f-]{36}$/),
+          durationMs: expect.any(Number),
+          outcome: 'error',
+        });
+      } finally {
+        errors?.mockRestore();
+      }
+    }
   });
 });

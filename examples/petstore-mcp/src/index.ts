@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * MCP Server generated from OpenAPI spec for swagger-petstore---openapi-3-0 v1.0.27
- * Generated on: 2026-10-24T18:18:25.542Z
+ * MCP Server generated from an OpenAPI specification.
+ * Generated on: 2026-12-29T03:32:48.416Z
  */
 
 import { existsSync } from 'node:fs';
@@ -32,8 +32,10 @@ interface McpToolDefinition {
     inputSchema: any;
     method: string;
     pathTemplate: string;
-    executionParameters: { name: string, in: string, style?: string, explode?: boolean }[];
+    executionParameters: { name: string; in: string; style?: string; explode?: boolean; jsonContent?: boolean; argumentName?: string; allowReserved?: boolean }[];
     requestBodyContentType?: string;
+    rawJsonBody?: boolean;
+    formEncoding?: Record<string, { style?: string; explode?: boolean; allowReserved?: boolean }>;
     serverUrl?: string;
     securityRequirements: any[];
     tags?: string[];
@@ -51,7 +53,7 @@ export const SERVER_VERSION = "1.0.27";
 export const SERVER_INSTRUCTIONS = "This is a sample Pet Store Server based on the OpenAPI 3.0 specification.  You can find out more about\nSwagger at [https://swagger.io](https://swagger.io). In the third iteration of the pet store, we've switched to the design first approach!\nYou can now help us improve the API whether it's by making changes to the definition itself or to the code.\nThat way, with time, we can improve the API in general, and expose some of the new features in OAS3.\n\nSome useful links:\n- [The Pet Store repository](https://github.com/swagger-api/swagger-petstore)\n- [The source API definition for the Pet Store](https://github.com/swagger-api/swagger-petstore/blob/master/src/main/resources/openapi.yaml)";
 // Base URL for the API, can be set via environment variable or determined from OpenAPI spec
 export const API_BASE_URL = process.env.API_BASE_URL || "https://petstore3.swagger.io/api/v3";
-console.error("API_BASE_URL is set to:", API_BASE_URL);
+
 
 /**
  * Map of tool definitions by name
@@ -497,20 +499,45 @@ server.setRequestHandler('tools/list', async () => {
 });
 
 
-server.setRequestHandler('tools/call', async (request: CallToolRequest): Promise<CallToolResult> => {
+server.setRequestHandler('tools/call', async (request: CallToolRequest, ctx): Promise<CallToolResult> => {
   const { name: toolName, arguments: toolArgs } = request.params;
   const toolDefinition = toolDefinitionMap.get(toolName);
   if (!toolDefinition) {
     // An unknown tool is a protocol error (JSON-RPC -32602), not a tool result.
-    console.error(`Error: Unknown tool requested: ${toolName}`);
     throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Unknown tool: ${toolName}`);
   }
-  return await executeApiTool(toolName, toolDefinition, toolArgs ?? {}, securitySchemes);
+  const started = Date.now();
+  const requestId = crypto.randomUUID();
+  const limits = upstreamLimits(process.env, ctx.mcpReq.signal);
+  const result = await executeApiTool(toolName, toolDefinition, toolArgs ?? {}, securitySchemes, limits);
+  console.error(JSON.stringify({
+    requestId, tool: toolName, durationMs: Date.now() - started,
+    outcome: result.isError ? 'error' : 'success',
+  }));
+  return result;
 });
 
   return server;
 }
 
+
+function positiveLimit(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 2147483647 ? parsed : fallback;
+}
+
+function upstreamLimits(env: Record<string, string | undefined>, caller?: AbortSignal) {
+  const timeout = AbortSignal.timeout(positiveLimit(env.MCP_UPSTREAM_TIMEOUT_MS, 30000));
+  const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
+  const maxBytes = positiveLimit(env.MCP_MAX_RESPONSE_BYTES, 10 * 1024 * 1024);
+  return { signal, timeout, maxBytes, tokenBytes: Math.min(maxBytes, 1024 * 1024) };
+}
+
+type UpstreamLimits = ReturnType<typeof upstreamLimits>;
+
+function abortMessage(limits: UpstreamLimits): string {
+  return limits.timeout.aborted ? 'Upstream request timed out.' : 'Upstream request cancelled.';
+}
 
 /**
  * Type definition for cached OAuth tokens
@@ -536,7 +563,7 @@ declare global {
  * @param requiredScopes Scopes declared by the operation's security requirement
  * @returns Acquired token or null if unable to acquire
  */
-async function acquireOAuth2Token(schemeName: string, scheme: any, requiredScopes: string[] = []): Promise<string | null | undefined> {
+async function acquireOAuth2Token(schemeName: string, scheme: any, requiredScopes: string[], limits: UpstreamLimits): Promise<string | null | undefined> {
     try {
         // Check if we have the necessary credentials (resolved per-scheme at runtime)
         const clientId = process.env[`OAUTH_CLIENT_ID_${schemeName.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase()}`];
@@ -626,6 +653,8 @@ async function acquireOAuth2Token(schemeName: string, scheme: any, requiredScope
         const response = await axios({
             method: 'POST',
             url: tokenUrl,
+            signal: limits.signal,
+            maxContentLength: limits.tokenBytes,
             headers: tokenRequestHeaders,
             data: formData.toString()
         });
@@ -641,15 +670,14 @@ async function acquireOAuth2Token(schemeName: string, scheme: any, requiredScope
                 expiresAt: now + (expiresIn * 1000) - 60000 // Expire 1 minute early
             };
             
-            console.error(`Successfully acquired OAuth2 token for '${schemeName}' (expires in ${expiresIn} seconds)`);
             return token;
         } else {
             console.error(`Failed to acquire OAuth2 token for '${schemeName}': No access_token in response`);
             return null;
         }
     } catch (error: unknown) {
-        const errorMessage = error instanceof Error ? error.message : String(error);
-        console.error(`Error acquiring OAuth2 token for '${schemeName}':`, errorMessage);
+        if (limits.signal.aborted || exceedsResponseLimit(error)) throw error;
+        console.error('OAuth2 token request failed.');
         return null;
     }
 }
@@ -662,7 +690,6 @@ interface UpstreamCredential {
     location: 'header' | 'query' | 'cookie';
     name: string;
     value: string;
-    description: string;
 }
 
 /**
@@ -688,7 +715,8 @@ function getSchemeEnv(prefix: string, schemeName: string): string | undefined {
 async function resolveSchemeCredential(
     schemeName: string,
     scheme: any,
-    scopes: string[]
+    scopes: string[],
+    limits: UpstreamLimits
 ): Promise<UpstreamCredential | null> {
     if (!scheme) return null;
 
@@ -703,7 +731,6 @@ async function resolveSchemeCredential(
             location,
             name: location === 'header' ? String(scheme.name).toLowerCase() : String(scheme.name),
             value: apiKey,
-            description: `API key '${schemeName}' in ${location} '${scheme.name}'`,
         };
     }
 
@@ -718,7 +745,6 @@ async function resolveSchemeCredential(
                 location: 'header',
                 name: 'authorization',
                 value: `Bearer ${token}`,
-                description: `Bearer token for '${schemeName}'`,
             };
         }
         if (httpScheme === 'basic') {
@@ -731,7 +757,6 @@ async function resolveSchemeCredential(
                 location: 'header',
                 name: 'authorization',
                 value: `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`,
-                description: `Basic authentication for '${schemeName}'`,
             };
         }
         return null;
@@ -742,7 +767,7 @@ async function resolveSchemeCredential(
     if (scheme.type === 'oauth2') {
         let token = getSchemeEnv('OAUTH_TOKEN', schemeName);
         if (!token && (scheme.flows?.clientCredentials || scheme.flows?.password)) {
-            token = (await acquireOAuth2Token(schemeName, scheme, scopes)) ?? undefined;
+            token = (await acquireOAuth2Token(schemeName, scheme, scopes, limits)) ?? undefined;
         }
         if (!token) return null;
         return {
@@ -750,7 +775,6 @@ async function resolveSchemeCredential(
             location: 'header',
             name: 'authorization',
             value: `Bearer ${token}`,
-            description: `OAuth2 token for '${schemeName}'${scopes.length > 0 ? ` (scopes: ${scopes.join(', ')})` : ''}`,
         };
     }
 
@@ -763,7 +787,6 @@ async function resolveSchemeCredential(
             location: 'header',
             name: 'authorization',
             value: `Bearer ${token}`,
-            description: `OpenID Connect token for '${schemeName}'`,
         };
     }
 
@@ -808,10 +831,10 @@ function hasConflictingCredentials(credentials: UpstreamCredential[]): boolean {
 function applyUpstreamCredential(
     credential: UpstreamCredential,
     headers: Record<string, string>,
-    queryParams: Record<string, any>
+    queryCredentials: URLSearchParams
 ): void {
     if (credential.location === 'query') {
-        queryParams[credential.name] = credential.value;
+        queryCredentials.set(credential.name, credential.value);
     } else if (credential.location === 'cookie') {
         // Add the cookie, preserving other cookies if they exist
         headers['cookie'] = `${credential.name}=${credential.value}${headers['cookie'] ? `; ${headers['cookie']}` : ''}`;
@@ -899,7 +922,8 @@ function describeMissingCredentials(
 async function resolveSecurityRequirements(
     requirements: Record<string, string[]>[] | undefined,
     allSecuritySchemes: Record<string, any>,
-    forwarded: Record<string, string> = {}
+    forwarded: Record<string, string>,
+    limits: UpstreamLimits
 ): Promise<SecurityResolution> {
     if (!Array.isArray(requirements) || requirements.length === 0) return { status: 'none' };
     let optional = false;
@@ -920,12 +944,12 @@ async function resolveSecurityRequirements(
                           location: 'header',
                           name: headerName,
                           value: forwarded[headerName],
-                          description: `forwarded client header '${headerName}' for '${schemeName}'`,
                       }
                     : await resolveSchemeCredential(
                           schemeName,
                           allSecuritySchemes[schemeName],
-                          Array.isArray(scopes) ? scopes : []
+                          Array.isArray(scopes) ? scopes : [],
+                          limits
                       );
             if (!credential) {
                 complete = false;
@@ -946,33 +970,136 @@ async function resolveSecurityRequirements(
 }
 
 
+const JSON_MEDIA_TYPE = /^(?:application\/(?:[^;\s]+\+)?|text\/)json\s*(?:;|$)/i;
+
+/** URL parsers normalize dot segments, including ones formed by label delimiters. */
+function assertNoDotSegments(path: string): void {
+  if (path.split('/').some(segment => /^(?:[.]|%2e){1,2}$/i.test(segment))) {
+    throw new Error('The expanded request path contains a dot segment. Check the path parameters.');
+  }
+}
+
+function parameterPart(name: string, style: string, part: unknown): string {
+  if (part !== null && typeof part === 'object') {
+    throw new Error(
+      'Parameter "' + name + '" requires primitive array items or object properties for ' + style + ' serialization.'
+    );
+  }
+  return String(part);
+}
+
 /**
- * Expands one query or cookie parameter into name/value pairs following its
+ * Expands one query, cookie or form parameter into name/value pairs following its
  * OpenAPI style and explode settings. Arrays repeat the name when exploded
  * (tag=red&tag=blue) and are joined by ',', ' ' or '|' otherwise (form,
  * spaceDelimited, pipeDelimited). Objects support form and deepObject.
  */
 function serializeParameter(
-    name: string,
-    value: unknown,
-    style: string = 'form',
-    explode: boolean = style === 'form'
+  name: string,
+  value: unknown,
+  style: string = 'form',
+  explode: boolean = style === 'form'
 ): [string, string][] {
-    const separator = style === 'spaceDelimited' ? ' ' : style === 'pipeDelimited' ? '|' : ',';
-    if (Array.isArray(value)) {
-        if (explode) return value.map((item): [string, string] => [name, String(item)]);
-        return [[name, value.map(String).join(separator)]];
+  const separator = style === 'spaceDelimited' ? ' ' : style === 'pipeDelimited' ? '|' : ',';
+  if (Array.isArray(value)) {
+    const items = value.filter(item => item != null).map(item => parameterPart(name, style, item));
+    if (!items.length) return [];
+    if (explode) return items.map((item): [string, string] => [name, item]);
+    return [[name, items.join(separator)]];
+  }
+  if (typeof value === 'object' && value !== null) {
+    const entries = Object.entries(value)
+      .filter(([, item]) => item != null)
+      .map(([key, item]): [string, string] => [key, parameterPart(name, style, item)]);
+    if (!entries.length) return [];
+    if (style === 'deepObject') {
+      return entries.map(([key, item]): [string, string] => [name + '[' + key + ']', item]);
     }
-    if (typeof value === 'object' && value !== null) {
-        const entries = Object.entries(value).filter(([, item]) => item !== undefined && item !== null);
-        if (style === 'deepObject') {
-            return entries.map(([key, item]): [string, string] => [name + '[' + key + ']', String(item)]);
-        }
-        if (explode) return entries.map(([key, item]): [string, string] => [key, String(item)]);
-        return [[name, entries.map(([key, item]) => key + separator + String(item)).join(separator)]];
-    }
-    return [[name, String(value)]];
+    if (explode) return entries;
+    return [[name, entries.map(([key, item]) => key + separator + item).join(separator)]];
+  }
+  return [[name, String(value)]];
 }
+
+// Restore reserved value characters only after encoding each pair. Keep delimiters
+// that would start another field, fragment, or form-space escape encoded.
+function encodePair(name: string, value: string, allowReserved = false): string {
+  const pair = new URLSearchParams([[name, value]]).toString();
+  if (!allowReserved) return pair;
+  const start = pair.indexOf('=') + 1;
+  const encoded = pair.slice(start).replace(/%(?:3A|2F|3F|5B|5D|40|21|24|27|28|29|2C|3B|3D)/gi,
+    (escape) => decodeURIComponent(escape));
+  return pair.slice(0, start) + encoded;
+}
+
+function serializeRequestBody(value: unknown, definition: McpToolDefinition): string {
+  const { requestBodyContentType: contentType = '', rawJsonBody, formEncoding } = definition;
+  if (formEncoding && value !== null && typeof value === 'object') {
+    const fields: string[] = [];
+    for (const [name, field] of Object.entries(value)) {
+      if (field == null) continue;
+      const options = formEncoding[name];
+      for (const [key, item] of serializeParameter(name, field, options?.style, options?.explode)) {
+        fields.push(encodePair(key, item, options?.allowReserved));
+      }
+    }
+    return fields.join('&');
+  }
+  if (!JSON_MEDIA_TYPE.test(contentType)) return String(value);
+  if (rawJsonBody && typeof value === 'string') {
+    // Preserve serialized documents exactly, including numbers outside JS's safe integer range.
+    try {
+      JSON.parse(value);
+      return value;
+    } catch {
+      // A plain string is also a valid value for an unconstrained JSON body.
+    }
+  }
+  return JSON.stringify(value);
+}
+
+/** Serializes a primitive, array, or flat object using its OpenAPI style and explode options. */
+function serializePathOrHeaderParameter(
+  parameter: McpToolDefinition['executionParameters'][number],
+  value: unknown
+): string {
+  const { name, in: location, style = 'simple', explode = false } = parameter;
+  const encode = (part: unknown): string => {
+    const text = parameterPart(name, style, part);
+    return location === 'path' ? encodeURIComponent(text) : text;
+  };
+  const matrixPair = (key: string, item: string): string =>
+    ';' + key + (item === '' ? '' : '=' + item);
+
+  // Percent-encode path data before inserting the style delimiters.
+  let parts: string[];
+  if (Array.isArray(value)) {
+    parts = value.map(encode);
+  } else if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value).map(
+      ([key, item]): [string, string] => [encode(key), encode(item)]
+    );
+    if (style === 'matrix' && explode) {
+      return entries.map(([key, item]) => matrixPair(key, item)).join('');
+    }
+    parts = entries.map(([key, item]) => key + (explode ? '=' : ',') + item);
+  } else {
+    parts = [encode(value)];
+  }
+
+  // RFC 6570 §2.3 treats an empty collection as undefined. A single empty item still expands.
+  if (parts.length === 0) return '';
+  // RFC 6570 §3.2.5 uses commas for a non-exploded list, dots for an exploded list.
+  if (style === 'label') return '.' + parts.join(explode ? '.' : ',');
+  if (style === 'matrix') {
+    const key = encode(name);
+    return explode
+      ? parts.map((item) => matrixPair(key, item)).join('')
+      : matrixPair(key, parts.join(','));
+  }
+  return parts.join(',');
+}
+
 
 /**
  * Executes an API tool with the provided arguments
@@ -987,7 +1114,8 @@ async function executeApiTool(
     toolName: string,
     definition: McpToolDefinition,
     toolArgs: JsonObject,
-    allSecuritySchemes: Record<string, any>
+    allSecuritySchemes: Record<string, any>,
+    limits: UpstreamLimits
 ): Promise<CallToolResult> {
   try {
     // Validate arguments against the tool's JSON Schema (no code generation, no eval).
@@ -1001,22 +1129,24 @@ async function executeApiTool(
     // Prepare URL, query parameters, headers, and request body
     let urlPath = definition.pathTemplate;
     const queryParams: Record<string, any> = {};
+    const queryCredentials = new URLSearchParams();
     const headers: Record<string, string> = { 'Accept': 'application/json' };
-    let requestBodyData: any = undefined;
+    let requestBodyData: string | undefined;
     const cookiePairs: [string, string][] = [];
 
     // Apply parameters to the URL path, query, headers, or cookies
     definition.executionParameters.forEach((param) => {
-        const value = validatedArgs[param.name];
+        const input = validatedArgs[param.argumentName ?? param.name];
+        const value = param.jsonContent ? JSON.stringify(input) : input;
         if (typeof value !== 'undefined' && value !== null) {
             if (param.in === 'path') {
-                urlPath = urlPath.replace(`{${param.name}}`, encodeURIComponent(String(value)));
+                urlPath = urlPath.replaceAll('{' + param.name + '}', serializePathOrHeaderParameter(param, value));
             }
             else if (param.in === 'query') {
                 queryParams[param.name] = value;
             }
             else if (param.in === 'header') {
-                headers[param.name.toLowerCase()] = String(value);
+                headers[param.name.toLowerCase()] = serializePathOrHeaderParameter(param, value);
             }
             else if (param.in === 'cookie') {
                 cookiePairs.push(...serializeParameter(param.name, value, param.style, param.explode));
@@ -1033,8 +1163,9 @@ async function executeApiTool(
 
     // Ensure all path parameters are resolved
     if (urlPath.includes('{')) {
-        throw new Error(`Failed to resolve path parameters: ${urlPath}`);
+        throw new Error('Failed to resolve path parameters.');
     }
+    assertNoDotSegments(urlPath);
     
     // Construct the full URL (operation and path-item servers win over the base URL)
     const baseUrl = resolveOperationBaseUrl(definition.serverUrl, API_BASE_URL);
@@ -1042,19 +1173,28 @@ async function executeApiTool(
 
     // Handle request body if needed
     if (definition.requestBodyContentType && typeof validatedArgs['requestBody'] !== 'undefined') {
-        requestBodyData = validatedArgs['requestBody'];
+        requestBodyData = serializeRequestBody(validatedArgs['requestBody'], definition);
         headers['content-type'] = definition.requestBodyContentType;
     }
 
     const forwardedHeaders: Record<string, string> = {};
 
+    // Validate query shapes before requesting credentials. Axios wraps serializer errors.
+    const queryPairs: [string, string, boolean?][] = [];
+    for (const [key, value] of Object.entries(queryParams)) {
+        if (value == null) continue;
+        const param = definition.executionParameters.find((p) => p.in === 'query' && p.name === key);
+        for (const [name, item] of serializeParameter(key, value, param?.style, param?.explode)) {
+            queryPairs.push([name, item, param?.allowReserved]);
+        }
+    }
+
     // Apply upstream credentials for this operation's security requirements
     // (OR across requirement objects, AND within one; see resolveSecurityRequirements).
-    const securityResolution = await resolveSecurityRequirements(definition.securityRequirements, allSecuritySchemes, forwardedHeaders);
+    const securityResolution = await resolveSecurityRequirements(definition.securityRequirements, allSecuritySchemes, forwardedHeaders, limits);
     if (securityResolution.status === 'applied') {
         for (const credential of securityResolution.credentials) {
-            applyUpstreamCredential(credential, headers, queryParams);
-            console.error(`Applied ${credential.description}`);
+            applyUpstreamCredential(credential, headers, queryCredentials);
         }
     } else if (securityResolution.status === 'unsatisfied') {
         // Fail closed (issue #82): do not call the API without the credentials it requires,
@@ -1063,7 +1203,6 @@ async function executeApiTool(
             console.warn(`Tool '${toolName}' requires security: ${securityResolution.summary}, but no complete set of credentials is configured. Sending the request without upstream credentials (MCP_ALLOW_MISSING_CREDENTIALS=true).`);
         } else {
             const message = describeMissingCredentials(toolName, definition.securityRequirements, allSecuritySchemes, []);
-            console.error(message);
             return { isError: true, content: [{ type: 'text', text: message }] };
         }
     }
@@ -1073,26 +1212,21 @@ async function executeApiTool(
     const config: AxiosRequestConfig = {
       method: definition.method.toUpperCase(),
       url: requestUrl,
+      signal: limits.signal,
+      maxContentLength: limits.maxBytes,
       params: queryParams,
       headers: headers,
-      // Serialize query params by their OpenAPI style and explode settings (issue #41):
-      // repeated keys by default, comma-joined with explode: false
-      paramsSerializer: (params: Record<string, any>) => {
-        const search = new URLSearchParams();
-        for (const [key, value] of Object.entries(params)) {
-          if (value === undefined || value === null) continue;
-          const param = definition.executionParameters.find((p) => p.in === 'query' && p.name === key);
-          for (const [name, item] of serializeParameter(key, value, param?.style, param?.explode)) {
-            search.append(name, item);
-          }
-        }
-        return search.toString();
+      paramsSerializer: () => {
+        // An exploded object can emit a key that belongs to an API credential.
+        const search = queryPairs
+          .filter(([name]) => !queryCredentials.has(name))
+          .map(([name, item, allowReserved]) => encodePair(name, item, allowReserved));
+        if (queryCredentials.size) search.push(queryCredentials.toString());
+        return search.join('&');
       },
-      ...(requestBodyData !== undefined && { data: requestBodyData }),
+      // The body is already encoded. Axios otherwise reinterprets strings and JSON sequences.
+      ...(requestBodyData !== undefined && { data: requestBodyData, transformRequest: [] }),
     };
-
-    // Log request info to stderr (doesn't affect MCP output)
-    console.error(`Executing tool "${toolName}": ${config.method} ${config.url}`);
 
     // Execute the request
     const response = await axios(config);
@@ -1103,7 +1237,7 @@ async function executeApiTool(
     const contentType = String(response.headers['content-type'] ?? '').toLowerCase();
     
     // Handle JSON responses
-    if (contentType.includes('application/json') && typeof response.data === 'object' && response.data !== null) {
+    if (JSON_MEDIA_TYPE.test(contentType) && typeof response.data === 'object' && response.data !== null) {
          try { 
              responseText = JSON.stringify(response.data, null, 2); 
          } catch (e) { 
@@ -1127,7 +1261,7 @@ async function executeApiTool(
 
     // A JSON object response is also returned as structuredContent (text unchanged).
     const structuredContent =
-        contentType.includes('application/json') &&
+        JSON_MEDIA_TYPE.test(contentType) &&
         typeof response.data === 'object' && response.data !== null && !Array.isArray(response.data)
             ? (response.data as Record<string, unknown>)
             : undefined;
@@ -1155,7 +1289,11 @@ async function executeApiTool(
     let errorMessage: string;
     
     // Format Axios errors specially
-    if (axios.isAxiosError(error)) { 
+    if (limits.signal.aborted) {
+        errorMessage = abortMessage(limits);
+    } else if (exceedsResponseLimit(error)) {
+        errorMessage = 'Upstream response exceeds the configured size limit.';
+    } else if (axios.isAxiosError(error)) {
         errorMessage = formatApiError(error); 
     }
     // Handle standard errors
@@ -1166,9 +1304,6 @@ async function executeApiTool(
     else { 
         errorMessage = 'Unexpected error: ' + String(error); 
     }
-    
-    // Log error to stderr
-    console.error(`Error during execution of tool '${toolName}':`, errorMessage);
     
     // Return the error to the client as a tool error so the model knows the call failed
     return { isError: true, content: [{ type: "text", text: errorMessage }] };
@@ -1185,9 +1320,9 @@ async function main() {
   // 2025-era initialize handshake. Each connection gets its own server instance.
   try {
     serveStdio(() => createServer(), {
-      onerror: (error) => console.error('MCP stdio error:', error),
+      onerror: () => console.error('MCP stdio error.'),
     });
-    console.error(`${SERVER_NAME} MCP Server (v${SERVER_VERSION}) running on stdio${API_BASE_URL ? `, proxying API at ${API_BASE_URL}` : ''}`);
+    console.error('MCP server running on stdio.');
   } catch (error) {
     console.error("Error during server startup:", error);
     process.exit(1);
@@ -1212,37 +1347,13 @@ main().catch((error) => {
   process.exit(1);
 });
 
-/**
- * Formats API errors for better readability
- * 
- * @param error Axios error
- * @returns Formatted error message
- */
+function exceedsResponseLimit(error: unknown): boolean {
+  return axios.isAxiosError(error) && error.code === 'ERR_BAD_RESPONSE' &&
+    error.message.includes('maxContentLength');
+}
+
+/** Status codes are safe to report. Upstream bodies and URLs can contain private data. */
 function formatApiError(error: AxiosError): string {
-    let message = 'API request failed.';
-    if (error.response) {
-        message = `API Error: Status ${error.response.status} (${error.response.statusText || 'Status text not available'}). `;
-        const responseData = error.response.data;
-        const MAX_LEN = 200;
-        if (typeof responseData === 'string') { 
-            message += `Response: ${responseData.substring(0, MAX_LEN)}${responseData.length > MAX_LEN ? '...' : ''}`; 
-        }
-        else if (responseData) { 
-            try { 
-                const jsonString = JSON.stringify(responseData); 
-                message += `Response: ${jsonString.substring(0, MAX_LEN)}${jsonString.length > MAX_LEN ? '...' : ''}`; 
-            } catch { 
-                message += 'Response: [Could not serialize data]'; 
-            } 
-        }
-        else { 
-            message += 'No response body received.'; 
-        }
-    } else if (error.request) {
-        message = 'API Network Error: No response received from server.';
-        if (error.code) message += ` (Code: ${error.code})`;
-    } else { 
-        message += `API Request Setup Error: ${error.message}`; 
-    }
-    return message;
+  if (error.response) return 'Upstream API error ' + error.response.status + '.';
+  return error.request ? 'API network error: no response received.' : 'API request setup failed.';
 }

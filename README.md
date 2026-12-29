@@ -22,7 +22,7 @@ npx openapi-mcp-generator --input ./openapi.json --output ./my-mcp
 
 ## ✨ Features
 
-- 🔧 **OpenAPI 3.x Support**: Converts any OpenAPI 3.0 or 3.1 spec into an MCP-compatible server (convert Swagger 2.0 first).
+- 🔧 **OpenAPI 3.x Support**: Generate tools from OpenAPI 3.0 and 3.1 operations. See [supported inputs](#supported-openapi-inputs) for serialization rules and limits. Convert Swagger 2.0 first.
 - 🔁 **Proxy Behavior**: Proxies calls to your original REST API while validating request structure and security.
 - 🔐 **Authentication Support**: API keys, Bearer tokens, Basic auth, and OAuth2 supported via environment variables; calls fail closed when required credentials are missing.
 - 🧪 **JSON Schema Validation**: Arguments are validated against each tool's JSON Schema 2020-12 input schema (no code generation, no `eval`).
@@ -49,7 +49,7 @@ npm install -g openapi-mcp-generator
 5.0 generates servers on the MCP TypeScript SDK v2 and supports MCP 2026-07-28 alongside 2025-era clients. Generated projects change, so upgrade deliberately:
 
 1. Commit your generated project, then regenerate with the same flags: `npx openapi-mcp-generator@5 -i ./openapi.json -o ./my-mcp --force`. `--force` overwrites generated files, including your edits.
-2. Use Node.js 22.19 or later to run the generator (generated projects need Node.js 22 or later), then run `npm install`. `@modelcontextprotocol/sdk` is replaced by `@modelcontextprotocol/server` (`^2.4.0`), and `zod`, `json-schema-to-zod`, `dotenv` and `uuid` by `@cfworker/json-schema`.
+2. Use Node.js 22.19 or later to run the generator, then run `npm install`. Generated stdio projects require Node.js 22+ and HTTP projects require 22.12+. `@modelcontextprotocol/sdk` is replaced by `@modelcontextprotocol/server` (`^2.4.0`), and `zod`, `json-schema-to-zod`, `dotenv` and `uuid` by `@cfworker/json-schema`.
 3. Update customized code to import from `@modelcontextprotocol/server` (stdio helpers from `@modelcontextprotocol/server/stdio`).
 4. Streamable HTTP and Worker servers are stateless: no `mcp-session-id`, and `GET` and `DELETE` on `/mcp` return `405`. Tool calls over `POST` are unaffected.
 5. Missing upstream credentials now fail closed with an error naming the variables to set; `MCP_ALLOW_MISSING_CREDENTIALS=true` restores the old behavior.
@@ -105,6 +105,7 @@ The [`examples/`](./examples) folder holds the Swagger Petstore generated with 5
 | `--include-operations`   |       | Comma-separated operationIds or tool names to generate. Combined with `--include-tags` as a union.                                             | _(all)_                           |
 | `--exclude-operations`   |       | Comma-separated operationIds or tool names to skip. Exclusions win over inclusions.                                                            | _(none)_                          |
 | `--output-schema`        |       | Declare each tool's `outputSchema` from its 2xx JSON response schema (objects only) and reject responses that do not match it.                 | `false`                           |
+| `--toolguard`            |       | Also emit `toolguard.yaml` and a `start:guarded` script that run the server behind [mcp-toolguard](#-guard-the-server-with-mcp-toolguard).     | `false`                           |
 | `--force`                |       | Overwrite existing files in the output directory without confirmation                                                                          | `false`                           |
 
 > **Configuring the API base URL at runtime:** the generated server reads
@@ -185,8 +186,18 @@ interface McpToolDefinition {
   method: string; // get, post, ...
   pathTemplate: string; // e.g. /pet/{petId}
   parameters: OpenAPIV3.ParameterObject[];
-  executionParameters: { name: string; in: string }[];
+  executionParameters: {
+    name: string;
+    in: string;
+    argumentName?: string; // MCP alias when the wire name collides
+    allowReserved?: boolean;
+    style?: string;
+    explode?: boolean;
+    jsonContent?: boolean;
+  }[];
   requestBodyContentType?: string;
+  rawJsonBody?: boolean; // schema-less JSON body accepting serialized text
+  formEncoding?: Record<string, { style?: string; explode?: boolean; allowReserved?: boolean }>;
   serverUrl?: string; // operation or path-item server, variables resolved
   baseUrl?: string; // set by getToolsFromOpenApi: the baseUrl option or root server, else ''
   securityRequirements: OpenAPIV3.SecurityRequirementObject[];
@@ -194,7 +205,7 @@ interface McpToolDefinition {
   tags?: string[];
   deprecated?: boolean;
   annotations?: McpToolAnnotations; // readOnlyHint, destructiveHint, idempotentHint, openWorldHint
-  outputSchema?: JSONSchema7; // lowest 2xx application/json response, when it is an object
+  outputSchema?: JSONSchema7; // lowest 2xx JSON response, when it is an object
 }
 ```
 
@@ -373,7 +384,7 @@ scheme declares a client credentials flow.
 ## 🧩 Generated tools
 
 - **Input schemas** are JSON Schema 2020-12 mapped from your OpenAPI schemas: `integer`, `format`,
-  `pattern`, enums and `allOf`/`anyOf`/`oneOf` are kept, `nullable` becomes a `null` type, `example`
+  `pattern`, enums and `allOf`/`anyOf`/`oneOf` are kept, `nullable` adds `null` to an explicit local type, `example`
   becomes `examples`, and `readOnly` properties are left out of request inputs.
 - **Validation:** arguments are checked against that schema before any request is sent. Problems come
   back as a tool error the model can fix, for example
@@ -396,13 +407,140 @@ scheme declares a client credentials flow.
           destructiveHint: false # a soft delete
   ```
 
+- **JSON inputs.** Parameters with a JSON schema under `content` travel as one JSON value.
+  For a JSON body without a schema, supply serialized JSON text. A body declared as
+  `type: string` always travels as a JSON string.
 - **Structured output:** a JSON response that is an object is also returned as `structuredContent`.
-  With `--output-schema`, each tool declares the schema of its lowest 2xx `application/json` response
+  With `--output-schema`, each tool declares the schema of its lowest 2xx JSON response
+  (including `application/*+json` and `text/json` media types)
   as `outputSchema` (object schemas only, `writeOnly` properties removed) and every response is
   validated against it; a response that does not match becomes a tool error that still shows the raw
   body. Leave it off if your spec does not describe real responses accurately.
 - **Server instructions:** the spec's `info.description` (trimmed, up to 2000 characters) is sent to
   clients as the server instructions.
+
+### Supported OpenAPI inputs
+
+- **Parameter names.** Unique names stay as declared. If locations share a name, the path
+  parameter keeps it, otherwise the first declaration does. Other locations get names such as
+  `query_id` or `header_id`, with `_2`, `_3` as needed. A body takes precedence over a parameter
+  named `requestBody`. The server sends the original wire names. Header parameters named
+  `Accept`, `Content-Type` or `Authorization` are ignored case-insensitively. Use security schemes
+  for credentials.
+- **Parameter values.** Path parameters support `simple`, `label` and `matrix`. Headers use
+  `simple`. Both accept primitives, arrays of primitives and flat objects. For label arrays,
+  `explode: false` produces `.blue,black` and `true` produces `.blue.black`. This follows
+  [RFC 6570 §3.2.5](https://www.rfc-editor.org/rfc/rfc6570#section-3.2.5). The
+  [OpenAPI 3.0.3 example](https://spec.openapis.org/oas/v3.0.3#style-examples) shows dots for both.
+  Whole path segments equal to `.` or `..` are rejected before URL normalization.
+- **Query and cookies.** Both default to `form` with `explode: true`. Queries also support
+  `spaceDelimited`, `pipeDelimited` and flat `deepObject`. Query and form field values with
+  `allowReserved: true` can contain literal characters such as `/`, `?` and `=`. The encoder
+  escapes `&`, `#` and `+` to preserve field boundaries and literal plus signs. Query, cookie and
+  form serialization skips null entries and empty collections. For nested data,
+  declare JSON `content` with a schema. Other parameter media types accept strings.
+- **Request bodies.** For OpenAPI 3.0, only POST, PUT and PATCH use `requestBody`. The generator
+  prefers a JSON media type with a schema, then falls back to the first declared media type.
+  An `application/x-www-form-urlencoded` object schema accepts a validated object or an already
+  encoded string. Object fields support primitives, primitive arrays and flat objects with
+  per-field `style`, `explode` and `allowReserved`. Other media types use raw strings.
+  Multipart assembly, per-part headers, binary file streaming and automatic base64 decoding
+  require custom handling.
+- **References.** The generator uses a generic object at recursive or unresolved references.
+  Validation at those points covers only the object type.
+
+### Upstream limits and logs
+
+Set the following positive integer values in the Node environment or as Worker variables.
+Missing or invalid values use the defaults.
+
+| Variable                  | Default  | Scope                                                                        |
+| ------------------------- | -------- | ---------------------------------------------------------------------------- |
+| `MCP_UPSTREAM_TIMEOUT_MS` | 30000    | One deadline across OAuth token acquisition, the API call and response reads |
+| `MCP_MAX_RESPONSE_BYTES`  | 10485760 | Each upstream response, with an additional 1 MiB ceiling for token responses |
+
+MCP cancellation propagated by the transport aborts in-flight requests. Timeout and size failures
+return tool errors. HTTP errors report the status code and omit the upstream error body.
+Node writes a JSON record to stderr with a request ID, tool name, duration in milliseconds and
+outcome. Request URLs, arguments, headers and response bodies stay out of these records.
+
+---
+
+## 🛡 Guard the server with mcp-toolguard
+
+An MCP server built from an API spec hands the model real write access to that API. With
+`--toolguard`, the generated project also runs behind [mcp-toolguard](https://github.com/harsha-iiiv/mcp-toolguard),
+a local proxy between the MCP client and the server that blocks poisoned tool descriptions, tools that
+change after you approved them, secrets in tool arguments and prompt injection in API responses.
+
+```bash
+openapi-mcp-generator --input ./petstore.json --output ./petstore-mcp --toolguard
+cd petstore-mcp && npm install
+npm run start:guarded
+```
+
+The generator writes a `toolguard.yaml` built from the tools it generated:
+
+- **Allow-list:** only the generated tools. A tool the server was not built with is hidden, and calls
+  to it are blocked. If filtering removes every tool, the policy denies all tools.
+- **Human approval for writes:** every tool that is not read-only (POST, PUT, PATCH and DELETE by
+  default, or as set by `x-mcp-annotations`) returns `APPROVAL REQUIRED … approve <id>`. Run
+  `npx mcp-toolguard-cli@0.2.0 approve <id>` and the identical call then goes through once.
+  Read-only tools run without asking.
+- **Destructive tools** are listed in a commented `deny:` line: uncomment it to forbid them instead.
+
+Point your MCP client at the guarded command (the exact line is printed at the end of generation and
+in the header of `toolguard.yaml`):
+
+```json
+{
+  "mcpServers": {
+    "petstore": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-toolguard-cli@0.2.0",
+        "run",
+        "--policy",
+        "/abs/path/petstore-mcp/toolguard.yaml",
+        "--server-id",
+        "petstore",
+        "--",
+        "node",
+        "/abs/path/petstore-mcp/build/index.js"
+      ],
+      "env": { "API_KEY_PETSTORE": "..." }
+    }
+  }
+}
+```
+
+Run `npm run build` once before your client starts this entry: it runs `build/index.js`, which
+`npm install` does not create (`npm run start:guarded` builds for you). The generated server loads
+`.env` from its working directory, and absolute paths alone do not change that. So either start the
+entry from the project directory (if your client supports a working directory) or pass the values
+from `.env` in the entry's `env` object, as above.
+
+For `web` and `streamable-http`, the generated project installs `mcp-toolguard-cli@0.2.0`.
+Its npm override selects a patched Zod 4 release for Toolguard. If you use another package
+manager, verify that it honors the override when installing dependencies.
+Build and start the server first (`npm run build`, then `npm run start:web` or `npm run start:http`).
+Point your MCP client at `node /abs/path/to/project/build/start-guarded.js` or run
+`npm run start:guarded` from the project. The launcher reads the explicit `--port` or
+`PORT` from the environment or project `.env` (default 3000). For `--port 0`, set
+`TOOLGUARD_PORT` in the launcher's environment to the port printed by the running server.
+
+Use `--inbound-auth bearer` to protect the server's own endpoint. Only calls through
+Toolguard receive policy checks. The HTTP launcher reads the first active token from
+`MCP_AUTH_TOKENS` or `MCP_AUTH_TOKEN` and passes it directly to Toolguard in memory.
+Keep the token in the environment or the generated project's private `.env` file.
+
+`--toolguard` is ignored with a warning for the `cloudflare-worker` target and with `--generate-lib`
+(a library build does not start a server). Regenerating with `--force` but without `--toolguard`
+preserves an existing `toolguard.yaml`. Node targets also warn that its allow-list may be outdated.
+The generated TypeScript configuration excludes inactive HTTP launchers so you can keep local
+edits and rebuild after disabling Toolguard. The stdio guard runs through `npx`.
+Set `mode: monitor` in `toolguard.yaml` to log and warn without blocking while you try it.
 
 ---
 
@@ -540,7 +678,7 @@ browser tab.
 
 ## ⚠️ Requirements
 
-- Node.js 22.19 or later to run the generator; generated projects require Node.js 22 or later (Node 20 reached end of life in April 2026)
+- Node.js 22.19+ for the generator, 22+ for generated stdio projects and 22.12+ for SSE and Streamable HTTP projects
 
 ---
 
@@ -558,11 +696,16 @@ browser tab.
 
 Contributions are welcome!
 
-1. Fork the repo
-2. Create a feature branch: `git checkout -b feature/amazing-feature`
-3. Run `npm run format.write` to format your code
-4. Commit your changes: `git commit -m "Add amazing feature"`
-5. Push and open a PR
+1. Fork the repository and create a feature branch from `dev`.
+2. Install dependencies with `npm ci` on Node.js 22.19 or later.
+3. Run `npm run format.check`, `npm run typecheck` and `npm test`.
+4. Push your branch and open a PR against `dev`.
+
+The test suite uses the v1 MCP SDK for 2025-era clients and the v2 client for the
+2026-07-28 protocol. Both are development dependencies. Generated servers use the v2 server package.
+
+Maintainers batch changes from `dev` into a release PR targeting `main`. Update the package version,
+lockfile and changelog once per release. A version change on `main` triggers npm publication.
 
 📌 Repository: [github.com/harsha-iiiv/openapi-mcp-generator](https://github.com/harsha-iiiv/openapi-mcp-generator)
 

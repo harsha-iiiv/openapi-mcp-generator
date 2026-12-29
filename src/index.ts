@@ -33,6 +33,16 @@ import { getServerInstructions, normalizeBoolean } from './utils/helpers.js';
 import { parseSpecSecurely } from './utils/parser-security.js';
 import { extractToolsFromApi, filterTools } from './parser/extract-tools.js';
 import { determineBaseUrl } from './utils/url.js';
+import {
+  INBOUND_TOKENS_ENV,
+  INBOUND_TOKEN_ENV,
+  TOOLGUARD_POLICY_FILE,
+  generateHttpGuardLauncher,
+  generateToolguardPolicy,
+  supportsToolguard,
+  toolguardClientConfig,
+  toolguardStartScript,
+} from './generator/toolguard.js';
 import pkg from '../package.json' with { type: 'json' };
 
 // Export programmatic API
@@ -174,7 +184,11 @@ program
   )
   .option(
     '--output-schema',
-    "Declare each tool's outputSchema from its first 2xx application/json response schema (object schemas only) and return a tool error when a response does not match it. Default: false."
+    "Declare each tool's outputSchema from its first 2xx JSON response schema (object schemas only) and return a tool error when a response does not match it. Default: false."
+  )
+  .option(
+    '--toolguard',
+    'Also emit toolguard.yaml and a start:guarded script that runs the server behind mcp-toolguard (https://github.com/harsha-iiiv/mcp-toolguard): only the generated tools are allowed and calls that can change data need human approval. Not for cloudflare-worker. Default: false.'
   )
   .option('--force', 'Overwrite existing files without prompting')
   .version(pkg.version) // Match package.json version
@@ -343,6 +357,7 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
         ['--insecure', Boolean(options.insecure)],
         ['--generate-lib', Boolean(options.generateLib)],
         ['--oauth-creds-in-body', Boolean(options.oauthCredsInBody)],
+        ['--toolguard', Boolean(options.toolguard)],
       ] as const) {
         if (present) {
           console.error(
@@ -421,15 +436,62 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
     console.error('Generating server code...');
     const serverTsContent = generateMcpServerCode(api, options, serverName, serverVersion);
 
+    // Optional mcp-toolguard policy: built from the same tool list the server is generated with.
+    const port = options.port;
+    if (options.toolguard && options.generateLib) {
+      // A library build only exports main(), so `node build/index.js` would exit without serving.
+      console.error(
+        'Warning: --toolguard is not supported with --generate-lib (the build does not start a server); ignoring.'
+      );
+    }
+    const withToolguard =
+      Boolean(options.toolguard) && supportsToolguard(options.transport) && !options.generateLib;
+    const withHttpGuard = withToolguard && HTTP_TRANSPORTS.includes(transport);
+    const toolguardOpts = {
+      bearer: inboundAuth === 'bearer' && HTTP_TRANSPORTS.includes(transport),
+    };
+    let toolguardPolicy: string | undefined;
+    if (!withToolguard) {
+      // A policy from an earlier --toolguard run would keep enforcing its old allow-list (and hide
+      // tools added since). Leave the user's file alone, but say so.
+      const stalePolicy = path.join(outputDir, TOOLGUARD_POLICY_FILE);
+      const staleExists = await fs
+        .stat(stalePolicy)
+        .then(() => true)
+        .catch(() => false);
+      if (staleExists) {
+        console.error(
+          `Warning: ${stalePolicy} is from an earlier --toolguard run and was not regenerated. ` +
+            'Its allow-list may not match the new tools: delete it, or regenerate with --toolguard.'
+        );
+      }
+    }
+    if (withToolguard) {
+      console.error('Generating mcp-toolguard policy...');
+      const tools = filterTools(
+        extractToolsFromApi(api, options.defaultInclude ?? true, options.maxToolNameLength ?? 64),
+        options
+      );
+      toolguardPolicy = generateToolguardPolicy(
+        tools,
+        serverName,
+        options.transport,
+        port,
+        toolguardOpts
+      );
+    }
+
     console.error('Generating package.json...');
     const packageJsonContent = generatePackageJson(
       serverName,
       serverVersion,
-      options.transport as TransportType
+      options.transport as TransportType,
+      withToolguard ? { 'start:guarded': toolguardStartScript(serverName, transport) } : undefined,
+      withHttpGuard
     );
 
     console.error('Generating tsconfig.json...');
-    const tsconfigJsonContent = generateTsconfigJson();
+    const tsconfigJsonContent = generateTsconfigJson(transport, withHttpGuard);
 
     console.error('Generating .gitignore...');
     const gitignoreContent = generateGitignore();
@@ -481,6 +543,21 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
 
     await fs.writeFile(envExamplePath, envExampleContent);
     console.error(` -> Created ${envExamplePath}`);
+
+    if (toolguardPolicy !== undefined) {
+      const policyPath = path.join(outputDir, TOOLGUARD_POLICY_FILE);
+      await fs.writeFile(policyPath, toolguardPolicy);
+      console.error(` -> Created ${policyPath}`);
+      if (withHttpGuard) {
+        const launcher = generateHttpGuardLauncher(
+          serverName,
+          transport,
+          port,
+          toolguardOpts.bearer
+        );
+        await fs.writeFile(path.join(srcDir, 'start-guarded.ts'), launcher);
+      }
+    }
 
     // Only write OAuth2 docs if there are OAuth2 security schemes
     if (oauth2DocsContent.includes('No OAuth2 security schemes defined')) {
@@ -537,18 +614,12 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
     console.error(`1. Navigate to the directory: cd ${outputDir}`);
     console.error(`2. Install dependencies: npm install`);
 
-    if (options.transport === 'web') {
-      console.error(`3. Build the TypeScript code: npm run build`);
-      console.error(`4. Run the server in web mode: npm run start:web`);
-      console.error(`   (This will start a web server on port ${options.port ?? 3000})`);
-      console.error(`   Open the playground at: http://localhost:${options.port ?? 3000}`);
-    } else if (options.transport === 'streamable-http') {
-      console.error(`3. Build the TypeScript code: npm run build`);
-      console.error(`4. Run the server in StreamableHTTP mode: npm run start:http`);
-      console.error(`   (This will start a StreamableHTTP server on port ${options.port ?? 3000})`);
-      console.error(`   Open the playground at: http://localhost:${options.port ?? 3000}`);
+    console.error(`3. Build the TypeScript code: npm run build`);
+    if (transport === 'web' || transport === 'streamable-http') {
+      const command = transport === 'web' ? 'start:web' : 'start:http';
+      console.error(`4. Run the server: npm run ${command}`);
+      console.error('   Open the playground URL printed at startup.');
     } else {
-      console.error(`3. Build the TypeScript code: npm run build`);
       console.error(`4. Run the server: npm start`);
       console.error(`   (This runs the built JavaScript code in build/index.js)`);
     }
@@ -556,6 +627,37 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
       console.error(
         `Inbound auth is on: set MCP_AUTH_TOKEN in .env; clients send Authorization: Bearer <token>.`
       );
+    }
+    if (withToolguard) {
+      console.error('\nmcp-toolguard (security proxy):');
+      console.error(
+        `- Policy: ${TOOLGUARD_POLICY_FILE} (allow-list of the generated tools; writes need approval)`
+      );
+      console.error(
+        toolguardOpts.bearer
+          ? `- Try it: set ${INBOUND_TOKEN_ENV} (or ${INBOUND_TOKENS_ENV}) in .env, then npm run start:guarded`
+          : `- Try it: npm run start:guarded`
+      );
+      // Absolute paths: MCP clients start commands from their own working directory.
+      const absoluteOut = path.resolve(outputDir);
+      const client = toolguardClientConfig(serverName, transport, absoluteOut);
+      console.error(`- MCP client config: ${JSON.stringify(client)}`);
+      if (HTTP_TRANSPORTS.includes(transport)) {
+        console.error('  Start the server first. Only calls through Toolguard are checked.');
+        if (port === 0) {
+          console.error(
+            '  Set TOOLGUARD_PORT in the launcher environment to the port printed at startup.'
+          );
+        } else if (port === undefined) {
+          console.error(
+            '  start:guarded reads PORT from the environment or project .env (default 3000).'
+          );
+        }
+      } else {
+        console.error(
+          `  (run npm run build first; either start it from ${absoluteOut} or pass the .env values in the entry's "env": the server loads .env from its working directory)`
+        );
+      }
     }
     console.error('---');
   } catch (error) {

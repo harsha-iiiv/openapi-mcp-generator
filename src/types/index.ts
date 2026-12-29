@@ -20,15 +20,19 @@ export type TransportType = 'stdio' | 'web' | 'streamable-http' | 'cloudflare-wo
 export type InboundAuthMode = 'none' | 'bearer';
 
 /**
- * How a generated server sends one OpenAPI parameter. `style` and `explode` are
- * set only for query and cookie parameters whose serialization differs from the
- * OpenAPI default (style form, explode true).
+ * How a generated server sends one OpenAPI parameter. `style` and `explode`
+ * are set only when they differ from the defaults for that location and style.
  */
 export interface ExecutionParameter {
   name: string;
   in: string;
+  /** Distinct MCP argument name when multiple inputs share a wire name. */
+  argumentName?: string;
+  allowReserved?: boolean;
   style?: string;
   explode?: boolean;
+  /** Encode a Parameter Object's JSON content as a single value. */
+  jsonContent?: boolean;
 }
 
 /**
@@ -105,10 +109,15 @@ export interface CliOptions {
   /** Drop these operations (operationId or generated tool name). Wins over inclusions. */
   excludeOperations?: string[];
   /**
-   * Declare each tool's outputSchema from its first 2xx application/json response
+   * Declare each tool's outputSchema from its first 2xx JSON response
    * schema (object schemas only) and validate responses against it. Default false.
    */
   outputSchema?: boolean;
+  /**
+   * Also emit a mcp-toolguard policy (toolguard.yaml) and a `start:guarded` script that runs the
+   * server behind the mcp-toolguard security proxy. Default false.
+   */
+  toolguard?: boolean;
 }
 
 /**
@@ -145,14 +154,14 @@ export interface McpToolDefinition {
   pathTemplate: string;
   /** OpenAPI parameter objects for this operation */
   parameters: OpenAPIV3.ParameterObject[];
-  /**
-   * Parameter names and locations for execution. Query and cookie parameters carry
-   * `style` and `explode` only when they differ from the OpenAPI defaults
-   * (style form, explode true).
-   */
+  /** Parameter names, locations, and serialization options for execution. */
   executionParameters: ExecutionParameter[];
   /** Content type for request body, if applicable */
   requestBodyContentType?: string;
+  /** A schema-less JSON body accepts serialized JSON text. */
+  rawJsonBody?: boolean;
+  /** Encoding settings for schema-backed URL-encoded forms. */
+  formEncoding?: Record<string, Pick<ExecutionParameter, 'style' | 'explode' | 'allowReserved'>>;
   /**
    * Server URL declared on the operation or its path item (variables resolved).
    * Absolute URLs replace the base URL; relative ones resolve against it.
@@ -176,7 +185,7 @@ export interface McpToolDefinition {
   /** Behavior hints derived from the HTTP method, overridable with `x-mcp-annotations` */
   annotations?: McpToolAnnotations;
   /**
-   * JSON Schema of the first (lowest) 2xx `application/json` response, when it describes
+   * JSON Schema of the first (lowest) 2xx JSON response, when it describes
    * an object (writeOnly properties removed). Generated servers declare it as the
    * tool's outputSchema only with --output-schema.
    */

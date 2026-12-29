@@ -3,7 +3,7 @@
  */
 import { McpToolDefinition } from '../types/index.js';
 import { OpenAPIV3 } from 'openapi-types';
-import { sanitizeForTemplate } from './helpers.js';
+import { JSON_MEDIA_TYPE, sanitizeForTemplate } from './helpers.js';
 
 /**
  * Generates the tool definition map code
@@ -69,6 +69,12 @@ export function generateToolDefinitionMap(
       const titleLine =
         tool.title !== undefined ? `\n    title: ${JSON.stringify(tool.title)},` : '';
       const annotationsString = JSON.stringify(tool.annotations ?? {});
+      const rawBodyLine = tool.rawJsonBody ? '\n    rawJsonBody: true,' : '';
+      const formLine = tool.formEncoding
+        ? `\n    formEncoding: ${JSON.stringify(tool.formEncoding)},`
+        : '';
+      const serverUrlLine =
+        tool.serverUrl !== undefined ? `\n    serverUrl: ${JSON.stringify(tool.serverUrl)},` : '';
       const outputSchemaLine =
         tool.outputSchema !== undefined
           ? `,\n    outputSchema: ${JSON.stringify(tool.outputSchema)}`
@@ -81,9 +87,9 @@ export function generateToolDefinitionMap(
     description: \`${escapedDescription}\`,
     inputSchema: ${schemaString},
     method: "${tool.method}",
-    pathTemplate: "${tool.pathTemplate}",
+    pathTemplate: ${JSON.stringify(tool.pathTemplate)},
     executionParameters: ${execParamsString},
-    requestBodyContentType: ${tool.requestBodyContentType ? `"${tool.requestBodyContentType}"` : 'undefined'},${tool.serverUrl !== undefined ? `\n    serverUrl: ${JSON.stringify(tool.serverUrl)},` : ''}
+    requestBodyContentType: ${JSON.stringify(tool.requestBodyContentType)},${rawBodyLine}${formLine}${serverUrlLine}
     securityRequirements: ${securityReqsString},
     tags: ${tagsString},
     deprecated: ${tool.deprecated ? 'true' : 'false'},
@@ -99,6 +105,164 @@ export function generateToolDefinitionMap(
  */
 export function withoutOutputSchemas(tools: McpToolDefinition[]): McpToolDefinition[] {
   return tools.map(({ outputSchema: _outputSchema, ...tool }) => tool);
+}
+
+/** One deadline spans credential acquisition, upstream I/O and response consumption. */
+export function generateUpstreamLimitsCode(): string {
+  return `
+function positiveLimit(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 2147483647 ? parsed : fallback;
+}
+
+function upstreamLimits(env: Record<string, string | undefined>, caller?: AbortSignal) {
+  const timeout = AbortSignal.timeout(positiveLimit(env.MCP_UPSTREAM_TIMEOUT_MS, 30000));
+  const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
+  const maxBytes = positiveLimit(env.MCP_MAX_RESPONSE_BYTES, 10 * 1024 * 1024);
+  return { signal, timeout, maxBytes, tokenBytes: Math.min(maxBytes, 1024 * 1024) };
+}
+
+type UpstreamLimits = ReturnType<typeof upstreamLimits>;
+
+function abortMessage(limits: UpstreamLimits): string {
+  return limits.timeout.aborted ? 'Upstream request timed out.' : 'Upstream request cancelled.';
+}
+`;
+}
+
+/** Request serialization shared by Node and Workers. */
+export function generateRequestSerializationCode(): string {
+  return `
+const JSON_MEDIA_TYPE = ${JSON_MEDIA_TYPE};
+
+/** URL parsers normalize dot segments, including ones formed by label delimiters. */
+function assertNoDotSegments(path: string): void {
+  if (path.split('/').some(segment => /^(?:[.]|%2e){1,2}$/i.test(segment))) {
+    throw new Error('The expanded request path contains a dot segment. Check the path parameters.');
+  }
+}
+
+function parameterPart(name: string, style: string, part: unknown): string {
+  if (part !== null && typeof part === 'object') {
+    throw new Error(
+      'Parameter "' + name + '" requires primitive array items or object properties for ' + style + ' serialization.'
+    );
+  }
+  return String(part);
+}
+
+/**
+ * Expands one query, cookie or form parameter into name/value pairs following its
+ * OpenAPI style and explode settings. Arrays repeat the name when exploded
+ * (tag=red&tag=blue) and are joined by ',', ' ' or '|' otherwise (form,
+ * spaceDelimited, pipeDelimited). Objects support form and deepObject.
+ */
+function serializeParameter(
+  name: string,
+  value: unknown,
+  style: string = 'form',
+  explode: boolean = style === 'form'
+): [string, string][] {
+  const separator = style === 'spaceDelimited' ? ' ' : style === 'pipeDelimited' ? '|' : ',';
+  if (Array.isArray(value)) {
+    const items = value.filter(item => item != null).map(item => parameterPart(name, style, item));
+    if (!items.length) return [];
+    if (explode) return items.map((item): [string, string] => [name, item]);
+    return [[name, items.join(separator)]];
+  }
+  if (typeof value === 'object' && value !== null) {
+    const entries = Object.entries(value)
+      .filter(([, item]) => item != null)
+      .map(([key, item]): [string, string] => [key, parameterPart(name, style, item)]);
+    if (!entries.length) return [];
+    if (style === 'deepObject') {
+      return entries.map(([key, item]): [string, string] => [name + '[' + key + ']', item]);
+    }
+    if (explode) return entries;
+    return [[name, entries.map(([key, item]) => key + separator + item).join(separator)]];
+  }
+  return [[name, String(value)]];
+}
+
+// Restore reserved value characters only after encoding each pair. Keep delimiters
+// that would start another field, fragment, or form-space escape encoded.
+function encodePair(name: string, value: string, allowReserved = false): string {
+  const pair = new URLSearchParams([[name, value]]).toString();
+  if (!allowReserved) return pair;
+  const start = pair.indexOf('=') + 1;
+  const encoded = pair.slice(start).replace(/%(?:3A|2F|3F|5B|5D|40|21|24|27|28|29|2C|3B|3D)/gi,
+    (escape) => decodeURIComponent(escape));
+  return pair.slice(0, start) + encoded;
+}
+
+function serializeRequestBody(value: unknown, definition: McpToolDefinition): string {
+  const { requestBodyContentType: contentType = '', rawJsonBody, formEncoding } = definition;
+  if (formEncoding && value !== null && typeof value === 'object') {
+    const fields: string[] = [];
+    for (const [name, field] of Object.entries(value)) {
+      if (field == null) continue;
+      const options = formEncoding[name];
+      for (const [key, item] of serializeParameter(name, field, options?.style, options?.explode)) {
+        fields.push(encodePair(key, item, options?.allowReserved));
+      }
+    }
+    return fields.join('&');
+  }
+  if (!JSON_MEDIA_TYPE.test(contentType)) return String(value);
+  if (rawJsonBody && typeof value === 'string') {
+    // Preserve serialized documents exactly, including numbers outside JS's safe integer range.
+    try {
+      JSON.parse(value);
+      return value;
+    } catch {
+      // A plain string is also a valid value for an unconstrained JSON body.
+    }
+  }
+  return JSON.stringify(value);
+}
+
+/** Serializes a primitive, array, or flat object using its OpenAPI style and explode options. */
+function serializePathOrHeaderParameter(
+  parameter: McpToolDefinition['executionParameters'][number],
+  value: unknown
+): string {
+  const { name, in: location, style = 'simple', explode = false } = parameter;
+  const encode = (part: unknown): string => {
+    const text = parameterPart(name, style, part);
+    return location === 'path' ? encodeURIComponent(text) : text;
+  };
+  const matrixPair = (key: string, item: string): string =>
+    ';' + key + (item === '' ? '' : '=' + item);
+
+  // Percent-encode path data before inserting the style delimiters.
+  let parts: string[];
+  if (Array.isArray(value)) {
+    parts = value.map(encode);
+  } else if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value).map(
+      ([key, item]): [string, string] => [encode(key), encode(item)]
+    );
+    if (style === 'matrix' && explode) {
+      return entries.map(([key, item]) => matrixPair(key, item)).join('');
+    }
+    parts = entries.map(([key, item]) => key + (explode ? '=' : ',') + item);
+  } else {
+    parts = [encode(value)];
+  }
+
+  // RFC 6570 §2.3 treats an empty collection as undefined. A single empty item still expands.
+  if (parts.length === 0) return '';
+  // RFC 6570 §3.2.5 uses commas for a non-exploded list, dots for an exploded list.
+  if (style === 'label') return '.' + parts.join(explode ? '.' : ',');
+  if (style === 'matrix') {
+    const key = encode(name);
+    return explode
+      ? parts.map((item) => matrixPair(key, item)).join('')
+      : matrixPair(key, parts.join(','));
+  }
+  return parts.join(',');
+}
+`;
 }
 
 /**
@@ -129,15 +293,22 @@ server.setRequestHandler('tools/list', async () => {
  */
 export function generateCallToolHandler(): string {
   return `
-server.setRequestHandler('tools/call', async (request: CallToolRequest): Promise<CallToolResult> => {
+server.setRequestHandler('tools/call', async (request: CallToolRequest, ctx): Promise<CallToolResult> => {
   const { name: toolName, arguments: toolArgs } = request.params;
   const toolDefinition = toolDefinitionMap.get(toolName);
   if (!toolDefinition) {
     // An unknown tool is a protocol error (JSON-RPC -32602), not a tool result.
-    console.error(\`Error: Unknown tool requested: \${toolName}\`);
     throw new ProtocolError(ProtocolErrorCode.InvalidParams, \`Unknown tool: \${toolName}\`);
   }
-  return await executeApiTool(toolName, toolDefinition, toolArgs ?? {}, securitySchemes);
+  const started = Date.now();
+  const requestId = crypto.randomUUID();
+  const limits = upstreamLimits(process.env, ctx.mcpReq.signal);
+  const result = await executeApiTool(toolName, toolDefinition, toolArgs ?? {}, securitySchemes, limits);
+  console.error(JSON.stringify({
+    requestId, tool: toolName, durationMs: Date.now() - started,
+    outcome: result.isError ? 'error' : 'success',
+  }));
+  return result;
 });
 `;
 }
