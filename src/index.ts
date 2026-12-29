@@ -37,10 +37,11 @@ import {
   INBOUND_TOKENS_ENV,
   INBOUND_TOKEN_ENV,
   TOOLGUARD_POLICY_FILE,
+  TOOLGUARD_VERSION,
   generateHttpGuardLauncher,
   generateToolguardPolicy,
   supportsToolguard,
-  toolguardRunArgs,
+  toolguardClientConfig,
   toolguardStartScript,
 } from './generator/toolguard.js';
 import pkg from '../package.json' with { type: 'json' };
@@ -184,7 +185,7 @@ program
   )
   .option(
     '--output-schema',
-    "Declare each tool's outputSchema from its first 2xx application/json response schema (object schemas only) and return a tool error when a response does not match it. Default: false."
+    "Declare each tool's outputSchema from its first 2xx JSON response schema (object schemas only) and return a tool error when a response does not match it. Default: false."
   )
   .option(
     '--toolguard',
@@ -485,10 +486,9 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
       serverName,
       serverVersion,
       options.transport as TransportType,
-      withToolguard
-        ? {
-            'start:guarded': toolguardStartScript(serverName, transport),
-          }
+      withToolguard ? { 'start:guarded': toolguardStartScript(serverName, transport) } : undefined,
+      withToolguard && HTTP_TRANSPORTS.includes(transport)
+        ? { 'mcp-toolguard-cli': TOOLGUARD_VERSION }
         : undefined
     );
 
@@ -642,24 +642,17 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
       );
       // Absolute paths: MCP clients start commands from their own working directory.
       const absoluteOut = path.resolve(outputDir);
-      const clientArgs = toolguardRunArgs(serverName, options.transport, port, toolguardOpts).map(
-        (arg) =>
-          arg === TOOLGUARD_POLICY_FILE
-            ? path.join(absoluteOut, TOOLGUARD_POLICY_FILE)
-            : arg === 'build/index.js'
-              ? path.join(absoluteOut, 'build', 'index.js')
-              : arg
-      );
-      console.error(`- MCP client config: "command": "npx", "args": ${JSON.stringify(clientArgs)}`);
+      const client = toolguardClientConfig(serverName, transport, absoluteOut);
+      console.error(`- MCP client config: ${JSON.stringify(client)}`);
       if (HTTP_TRANSPORTS.includes(transport)) {
         console.error('  Start the server first. Only calls through Toolguard are checked.');
         if (port === 0) {
           console.error(
-            '  Set TOOLGUARD_PORT to the port printed at startup and replace <TOOLGUARD_PORT> in the client URL.'
+            '  Set TOOLGUARD_PORT in the launcher environment to the port printed at startup.'
           );
         } else if (port === undefined) {
           console.error(
-            '  start:guarded reads PORT (default 3000). Update the client URL if PORT differs.'
+            '  start:guarded reads PORT from the environment or project .env (default 3000).'
           );
         }
       } else {

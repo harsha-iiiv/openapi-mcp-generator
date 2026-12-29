@@ -4,14 +4,16 @@
  * @param serverName Server name
  * @param serverVersion Server version
  * @param transportType Type of transport to use (stdio, web, or streamable-http)
- * @param extraScripts Additional npm scripts (e.g. start:guarded for --toolguard)
+ * @param extraScripts Additional npm scripts, e.g. start:guarded
+ * @param extraDependencies Runtime dependencies used by optional generated files
  * @returns JSON string for package.json
  */
 export function generatePackageJson(
   serverName: string,
   serverVersion: string,
   transportType: string = 'stdio',
-  extraScripts?: Record<string, string>
+  extraScripts?: Record<string, string>,
+  extraDependencies?: Record<string, string>
 ): string {
   const includeWebDeps = transportType === 'web' || transportType === 'streamable-http';
 
@@ -63,6 +65,7 @@ export function generatePackageJson(
   }
 
   if (extraScripts) Object.assign(packageData.scripts, extraScripts);
+  if (extraDependencies) Object.assign(packageData.dependencies, extraDependencies);
 
   return JSON.stringify(packageData, null, 2);
 }

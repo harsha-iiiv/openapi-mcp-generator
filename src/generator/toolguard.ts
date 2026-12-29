@@ -11,13 +11,14 @@
  *   - calls that can change data (every tool that is not read-only) need human approval
  *   - destructive tools are listed so they can be denied outright with one edit
  *
- * Nothing here adds a dependency to the generator or to the generated project: the scripts run
- * mcp-toolguard through `npx`, pinned to a minor version.
+ * HTTP launchers use the local Toolguard library to keep credentials out of process arguments.
  */
+import path from 'node:path';
 import type { McpToolDefinition, TransportType } from '../types/index.js';
 
 /** npm package and version range of mcp-toolguard used in generated scripts and configs. */
-export const TOOLGUARD_PACKAGE = 'mcp-toolguard-cli@0.2';
+export const TOOLGUARD_VERSION = '0.2.0';
+export const TOOLGUARD_PACKAGE = 'mcp-toolguard-cli@' + TOOLGUARD_VERSION;
 
 /** File name of the generated policy (mcp-toolguard also finds it automatically in the cwd). */
 export const TOOLGUARD_POLICY_FILE = 'toolguard.yaml';
@@ -73,33 +74,30 @@ export interface ToolguardRunOptions {
   bearer?: boolean;
 }
 
-function guardCommand(serverName: string, transport: string | undefined): string[] {
-  const args = [
-    TOOLGUARD_PACKAGE,
-    'run',
-    '--policy',
-    TOOLGUARD_POLICY_FILE,
-    '--server-id',
-    serverName,
-  ];
-  if (isHttpTransport(transport))
-    args.push('--transport', transport === 'web' ? 'sse' : 'http', '--url');
-  return args;
+function guardCommand(serverName: string, policy: string): string[] {
+  return ['run', '--policy', policy, '--server-id', serverName];
 }
 
-/** The command an MCP client runs to start the guarded server, for docs and next steps. */
-export function toolguardRunArgs(
+/** A client may launch from outside the generated project. */
+export function toolguardClientConfig(
   serverName: string,
-  transport: TransportType | string | undefined,
-  port: number | undefined,
-  opts: ToolguardRunOptions = {}
-): string[] {
-  const base = ['-y', ...guardCommand(serverName, transport)];
-  if (!isHttpTransport(transport)) return [...base, '--', 'node', 'build/index.js'];
-  const endpoint = transport === 'web' ? 'sse' : 'mcp';
-  const url = `http://localhost:${port === 0 ? '<TOOLGUARD_PORT>' : (port ?? 3000)}/${endpoint}`;
-  const auth = opts.bearer ? ['--header', `Authorization: Bearer <${INBOUND_TOKEN_ENV}>`] : [];
-  return [...base, url, ...auth];
+  transport: string | undefined,
+  directory: string
+): { command: string; args: string[] } {
+  if (isHttpTransport(transport)) {
+    return { command: 'node', args: [path.join(directory, 'build/start-guarded.js')] };
+  }
+  return {
+    command: 'npx',
+    args: [
+      '-y',
+      TOOLGUARD_PACKAGE,
+      ...guardCommand(serverName, path.join(directory, TOOLGUARD_POLICY_FILE)),
+      '--',
+      'node',
+      path.join(directory, 'build/index.js'),
+    ],
+  };
 }
 
 /**
@@ -111,23 +109,18 @@ export function generateToolguardPolicy(
   serverName: string,
   transport: TransportType | string | undefined,
   port: number | undefined,
-  opts: Pick<ToolguardRunOptions, 'bearer'> = {}
+  opts: ToolguardRunOptions = {}
 ): string {
   const { readOnly, writes, destructive } = classifyTools(tools);
   const http = isHttpTransport(transport);
   const projectDir = `/absolute/path/to/${serverName}`;
-  const args = toolguardRunArgs(serverName, transport, port, opts).map((a) =>
-    a === TOOLGUARD_POLICY_FILE ? `${projectDir}/${TOOLGUARD_POLICY_FILE}` : a
-  );
-  const clientArgs = JSON.stringify(
-    args.map((a) => (a === 'build/index.js' ? `${projectDir}/build/index.js` : a))
-  );
+  const client = toolguardClientConfig(serverName, transport, projectDir);
   const startCmd = transport === 'web' ? 'npm run start:web' : 'npm run start:http';
   const portNote =
     port === 0
-      ? '# Set TOOLGUARD_PORT to the port printed at startup and replace <TOOLGUARD_PORT> in the client config.\n'
+      ? '# Set TOOLGUARD_PORT in the launcher environment to the port printed at startup.\n'
       : port === undefined
-        ? '# start:guarded reads PORT (default 3000). Update the client URL above if PORT differs.\n'
+        ? '# start:guarded reads PORT from the environment or project .env (default 3000).\n'
         : '';
   const transportNotes = http
     ? `#
@@ -136,9 +129,8 @@ ${portNote}# The policy applies only to calls that go through toolguard: a clien
 # own port directly skips it.${opts.bearer ? '' : ' Use --inbound-auth bearer so a direct connection needs a token.'}
 ${
   opts.bearer
-    ? `# The server requires a bearer token: replace <${INBOUND_TOKEN_ENV}> with the value from .env (it is a
-# secret, so keep that client config private). npm run start:guarded reads it from the environment
-# instead, like the server: the first entry of ${INBOUND_TOKENS_ENV}, else ${INBOUND_TOKEN_ENV}.
+    ? `# The launcher reads the first active token from ${INBOUND_TOKENS_ENV} or ${INBOUND_TOKEN_ENV}
+# in the environment or project .env and passes it to Toolguard in memory.
 `
     : ''
 }`
@@ -162,7 +154,7 @@ ${
 # Approve a call:    npx ${TOOLGUARD_PACKAGE} approve <id>      (the id is in the tool result)
 #
 # MCP client config (Claude Desktop, Cursor, Claude Code: "mcpServers"; VS Code: "servers"):
-#   "${serverName}": { "command": "npx", "args": ${clientArgs} }
+#   "${serverName}": ${JSON.stringify(client)}
 ${transportNotes}
 version: 1
 mode: enforce # "monitor" logs and warns but never blocks: useful for a first run
@@ -170,12 +162,15 @@ mode: enforce # "monitor" logs and warns but never blocks: useful for a first ru
 tools:
   # Only the ${tools.length} tool(s) this project was generated with. A tool the server was not built
   # with (for example from a modified build) is hidden and its calls are blocked.
-  allow:${yamlList(tools.map((t) => t.name))}
+${
+  tools.length === 0
+    ? '  deny: ["*"]'
+    : `  allow:${yamlList(tools.map((t) => t.name))}
+  # Uncomment to forbid destructive tools instead of asking for approval.
+  # deny: ${JSON.stringify(destructive)}`
+}
   unlisted: block
   unknown: block
-  # Destructive tools (DELETE/PUT/PATCH unless x-mcp-annotations says otherwise). To forbid them
-  # entirely instead of asking for approval, uncomment:
-  # deny: ${destructive.length ? JSON.stringify(destructive) : '[]'}
 
 approval:
   # ${writes.length} tool(s) that can change data (not read-only) wait for a human:
@@ -187,7 +182,7 @@ approval:
 
 /**
  * The server and guard start separately. Resolve the port and bearer credentials
- * at launch, without passing the contents of the server's .env file to npm.
+ * in the generated launcher, using the project directory even for external clients.
  */
 export function generateHttpGuardLauncher(
   serverName: string,
@@ -195,7 +190,8 @@ export function generateHttpGuardLauncher(
   port: number | undefined,
   bearer: boolean
 ): string {
-  const args = guardCommand(serverName, transport);
+  const args = guardCommand(serverName, TOOLGUARD_POLICY_FILE);
+  args.push('--transport', transport === 'web' ? 'sse' : 'http', '--url');
   const endpoint = transport === 'web' ? '/sse' : '/mcp';
   const portExpression =
     port === 0
@@ -203,11 +199,14 @@ export function generateHttpGuardLauncher(
       : port === undefined
         ? 'Number(process.env.PORT ?? fileEnv.PORT) || 3000'
         : String(port);
-  return `import { spawnSync } from 'node:child_process';
+  return `import { runCli } from 'mcp-toolguard-cli';
+import { fileURLToPath } from 'node:url';
 import { existsSync, readFileSync } from 'node:fs';
 import { parseEnv } from 'node:util';
 
-const fileEnv: NodeJS.ProcessEnv = existsSync('.env') ? parseEnv(readFileSync('.env', 'utf8')) : {};
+const project = new URL('../', import.meta.url);
+const envFile = new URL('.env', project);
+const fileEnv: NodeJS.ProcessEnv = existsSync(envFile) ? parseEnv(readFileSync(envFile, 'utf8')) : {};
 const port = ${portExpression};
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('${port === 0 ? 'Set TOOLGUARD_PORT to the port printed by the running server.' : 'Expected a port from 1 to 65535.'}');
@@ -226,11 +225,13 @@ args.push('--header', 'Authorization: Bearer ' + token);
 `
     : ''
 }
-const npm = process.env.npm_execpath;
-if (!npm) throw new Error('Start Toolguard with npm run start:guarded.');
-const result = spawnSync(process.execPath, [npm, 'exec', '--yes', '--', ...args], { stdio: 'inherit' });
-if (result.error) throw result.error;
-process.exitCode = result.status ?? 1;
+// Keep credentials in this process. Never pass the header to a subprocess or process.argv.
+process.exitCode = await runCli(args, {
+  cwd: fileURLToPath(project),
+  env: process.env,
+  stdout: process.stdout,
+  stderr: process.stderr,
+});
 `;
 }
 
@@ -239,5 +240,5 @@ export function toolguardStartScript(
   transport: TransportType | string | undefined
 ): string {
   if (isHttpTransport(transport)) return 'node build/start-guarded.js';
-  return 'npm run build && npx ' + toolguardRunArgs(serverName, transport, undefined).join(' ');
+  return 'npm run build && npx ' + toolguardClientConfig(serverName, transport, '.').args.join(' ');
 }

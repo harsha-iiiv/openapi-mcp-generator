@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a local MCP security proxy. The policy is built from the generated tools: only those tools are
   allowed, calls that can change data (every tool that is not read-only) need human approval, and
   destructive tools are listed for an optional deny. Works for `stdio`, `web` and `streamable-http`;
-  ignored with a warning for `cloudflare-worker`. Adds no dependency; default output is unchanged.
+  ignored with a warning for `cloudflare-worker`. Guarded HTTP projects install Toolguard and pass credentials in memory.
 
 - **Universal playground.** The hosted playground at https://mcp.pidata.tech/playground/ connects
   to any remote MCP server from the browser with nothing to install: custom headers, a bearer

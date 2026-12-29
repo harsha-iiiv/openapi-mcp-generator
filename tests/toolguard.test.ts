@@ -7,6 +7,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createPolicyEngine, loadPolicy } from 'mcp-toolguard-cli';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -14,7 +15,8 @@ import {
   classifyTools,
   generateToolguardPolicy,
   supportsToolguard,
-  toolguardRunArgs,
+  toolguardClientConfig,
+  TOOLGUARD_VERSION,
   toolguardStartScript,
 } from '../src/generator/toolguard.js';
 import type { McpToolDefinition } from '../src/types/index.js';
@@ -90,45 +92,20 @@ describe('toolguard policy generation', () => {
     expect(policy).toContain('    - "yes"');
   });
 
-  it('wraps stdio servers by command and HTTP servers by URL', () => {
-    expect(toolguardRunArgs('petstore', 'stdio', 3000)).toEqual([
-      '-y',
-      TOOLGUARD_PACKAGE,
-      'run',
-      '--policy',
-      'toolguard.yaml',
-      '--server-id',
-      'petstore',
-      '--',
-      'node',
-      'build/index.js',
-    ]);
-    expect(toolguardRunArgs('petstore', 'streamable-http', 4100).slice(-4)).toEqual([
-      '--transport',
-      'http',
-      '--url',
-      'http://localhost:4100/mcp',
-    ]);
-    expect(toolguardRunArgs('petstore', 'web', 3000).slice(-4)).toEqual([
-      '--transport',
-      'sse',
-      '--url',
-      'http://localhost:3000/sse',
-    ]);
+  it('launches HTTP guards in process and keeps credentials out of client arguments', () => {
+    for (const transport of ['streamable-http', 'web']) {
+      const client = toolguardClientConfig('petstore', transport, repoRoot);
+      expect(client).toEqual({
+        command: 'node',
+        args: [path.join(repoRoot, 'build', 'start-guarded.js')],
+      });
+      const policy = generateToolguardPolicy(TOOLS, 'petstore', transport, 3000, { bearer: true });
+      expect(policy).toContain('start-guarded.js');
+      expect(policy).not.toContain('--header');
+      expect(policy).not.toContain('Bearer ');
+      expect(toolguardStartScript('petstore', transport)).toBe('node build/start-guarded.js');
+    }
     expect(toolguardStartScript('petstore', 'stdio')).toMatch(/^npm run build && npx -y /);
-    expect(toolguardStartScript('petstore', 'streamable-http')).toBe('node build/start-guarded.js');
-  });
-
-  it('bearer auth: sends the token header without writing the token anywhere', () => {
-    const args = toolguardRunArgs('petstore', 'streamable-http', 3000, { bearer: true });
-    expect(args.slice(-2)).toEqual(['--header', 'Authorization: Bearer <MCP_AUTH_TOKEN>']);
-    // stdio has no inbound auth: no header even if asked.
-    expect(toolguardRunArgs('petstore', 'stdio', 3000, { bearer: true })).not.toContain('--header');
-
-    const policy = generateToolguardPolicy([], 'petstore', 'streamable-http', 3000, {
-      bearer: true,
-    });
-    expect(policy).toContain('"--header","Authorization: Bearer <MCP_AUTH_TOKEN>"');
   });
 
   it('documents transport-specific limits in the policy header', () => {
@@ -189,7 +166,7 @@ describe('--toolguard CLI', () => {
     );
     expect(res.status).toBe(0);
     const line = res.stderr.split('\n').find((l) => l.includes('MCP client config')) ?? '';
-    const args = JSON.parse(line.slice(line.indexOf('[')));
+    const { args } = JSON.parse(line.slice(line.indexOf('{')));
     expect(args).toContain(path.join(path.resolve(out), 'toolguard.yaml'));
     expect(args).toContain(path.join(path.resolve(out), 'build', 'index.js'));
     expect(args).not.toContain('toolguard.yaml');
@@ -218,14 +195,27 @@ describe('--toolguard CLI', () => {
     expect(listAfter(policy, 'tools')).toEqual([]);
   });
 
-  // Exercise the compiled launcher with an npm stand-in that records its arguments.
+  it('denies every definition and call if filtering removes all tools', () => {
+    const out = path.join(workdir, 'empty');
+    generate(out, ['--toolguard', '--exclude-operations', 'createItem,getItemById,listItems']);
+    const { policy } = loadPolicy(path.join(out, 'toolguard.yaml'));
+    const engine = createPolicyEngine(policy);
+    const name = 'newWriteTool';
+    const listed = engine.evaluate({ kind: 'tool_definition', tool: { name } }, []);
+    expect(listed.action).toBe('block');
+    const call = engine.evaluate(
+      { kind: 'tool_call', requestId: 1, toolName: name, arguments: {} },
+      [],
+      { knownTool: true }
+    );
+    expect(call.action).toBe('block');
+  });
+
   function guard(out: string, env: Record<string, string>) {
-    const npm = path.join(out, 'record-npm.cjs');
-    fs.writeFileSync(npm, 'console.log(JSON.stringify(process.argv.slice(2)));');
-    return spawnSync(process.execPath, ['build/start-guarded.js'], {
-      cwd: out,
+    return spawnSync(process.execPath, [path.join(out, 'build/start-guarded.js')], {
+      cwd: workdir,
       encoding: 'utf8',
-      env: { npm_execpath: npm, ...env },
+      env,
     });
   }
 
@@ -239,6 +229,27 @@ describe('--toolguard CLI', () => {
       '-p',
       out,
     ]);
+    expect(pkg.dependencies['mcp-toolguard-cli']).toBe(TOOLGUARD_VERSION);
+    // Compile against the real library, then observe the in-memory call from a separate cwd.
+    const mock = path.join(out, 'node_modules/mcp-toolguard-cli');
+    fs.mkdirSync(mock, { recursive: true });
+    fs.writeFileSync(
+      path.join(mock, 'package.json'),
+      JSON.stringify({ type: 'module', exports: './index.js' })
+    );
+    fs.writeFileSync(
+      path.join(mock, 'index.js'),
+      `
+      import { realpathSync } from 'node:fs';
+      import assert from 'node:assert/strict';
+      export async function runCli(args, io) {
+        assert.deepEqual(process.argv.slice(2), []);
+        assert.equal(realpathSync(io.cwd), realpathSync(${JSON.stringify(out)}));
+        io.stdout.write(JSON.stringify(args));
+        return 0;
+      }
+    `
+    );
     return out;
   }
 
@@ -258,7 +269,13 @@ describe('--toolguard CLI', () => {
       const run = guard(out, { PORT: '4123', MCP_AUTH_TOKENS: tokens });
       expect(run.status, run.stderr).toBe(0);
       const args = JSON.parse(run.stdout);
-      expect(args.slice(0, 5)).toEqual(['exec', '--yes', '--', TOOLGUARD_PACKAGE, 'run']);
+      expect(args.slice(0, 5)).toEqual([
+        'run',
+        '--policy',
+        'toolguard.yaml',
+        '--server-id',
+        'sample-api',
+      ]);
       expect(args.slice(-6)).toEqual([
         '--transport',
         'http',
@@ -279,7 +296,7 @@ describe('--toolguard CLI', () => {
   it('requires the bound port for --port 0 and rejects invalid values', () => {
     const out = buildGuard('ephemeral', ['--transport', 'streamable-http', '--port', '0']);
     const policy = fs.readFileSync(path.join(out, 'toolguard.yaml'), 'utf8');
-    expect(policy).toContain('http://localhost:<TOOLGUARD_PORT>/mcp');
+    expect(policy).toContain('Set TOOLGUARD_PORT');
     for (const port of ['', '0', '65536', 'invalid']) {
       const run = guard(out, { PORT: '3000', TOOLGUARD_PORT: port });
       expect(run.status).not.toBe(0);
