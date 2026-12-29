@@ -648,11 +648,16 @@ browser tab.
 
 Contributions are welcome!
 
-1. Fork the repo
-2. Create a feature branch: `git checkout -b feature/amazing-feature`
-3. Run `npm run format.write` to format your code
-4. Commit your changes: `git commit -m "Add amazing feature"`
-5. Push and open a PR
+1. Fork the repository and create a feature branch from `dev`.
+2. Install dependencies with `npm ci` on Node.js 22.19 or later.
+3. Run `npm run format.check`, `npm run typecheck` and `npm test`.
+4. Push your branch and open a PR against `dev`.
+
+The test suite uses the v1 MCP SDK for 2025-era clients and the v2 client for the
+2026-07-28 protocol. Both are development dependencies. Generated servers use the v2 server package.
+
+Maintainers batch changes from `dev` into a release PR targeting `main`. Update the package version,
+lockfile and changelog once per release. A version change on `main` triggers npm publication.
 
 📌 Repository: [github.com/harsha-iiiv/openapi-mcp-generator](https://github.com/harsha-iiiv/openapi-mcp-generator)
 
