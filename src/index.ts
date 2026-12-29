@@ -37,6 +37,7 @@ import {
   INBOUND_TOKENS_ENV,
   INBOUND_TOKEN_ENV,
   TOOLGUARD_POLICY_FILE,
+  generateHttpGuardLauncher,
   generateToolguardPolicy,
   supportsToolguard,
   toolguardRunArgs,
@@ -436,7 +437,7 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
     const serverTsContent = generateMcpServerCode(api, options, serverName, serverVersion);
 
     // Optional mcp-toolguard policy: built from the same tool list the server is generated with.
-    const port = options.port ?? 3000;
+    const port = options.port;
     if (options.toolguard && options.generateLib) {
       // A library build only exports main(), so `node build/index.js` would exit without serving.
       console.error(
@@ -486,12 +487,7 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
       options.transport as TransportType,
       withToolguard
         ? {
-            'start:guarded': toolguardStartScript(
-              serverName,
-              options.transport,
-              port,
-              toolguardOpts
-            ),
+            'start:guarded': toolguardStartScript(serverName, transport),
           }
         : undefined
     );
@@ -554,6 +550,15 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
       const policyPath = path.join(outputDir, TOOLGUARD_POLICY_FILE);
       await fs.writeFile(policyPath, toolguardPolicy);
       console.error(` -> Created ${policyPath}`);
+      if (transport === 'web' || transport === 'streamable-http') {
+        const launcher = generateHttpGuardLauncher(
+          serverName,
+          transport,
+          port,
+          toolguardOpts.bearer
+        );
+        await fs.writeFile(path.join(srcDir, 'start-guarded.ts'), launcher);
+      }
     }
 
     // Only write OAuth2 docs if there are OAuth2 security schemes
@@ -611,18 +616,12 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
     console.error(`1. Navigate to the directory: cd ${outputDir}`);
     console.error(`2. Install dependencies: npm install`);
 
-    if (options.transport === 'web') {
-      console.error(`3. Build the TypeScript code: npm run build`);
-      console.error(`4. Run the server in web mode: npm run start:web`);
-      console.error(`   (This will start a web server on port ${options.port ?? 3000})`);
-      console.error(`   Open the playground at: http://localhost:${options.port ?? 3000}`);
-    } else if (options.transport === 'streamable-http') {
-      console.error(`3. Build the TypeScript code: npm run build`);
-      console.error(`4. Run the server in StreamableHTTP mode: npm run start:http`);
-      console.error(`   (This will start a StreamableHTTP server on port ${options.port ?? 3000})`);
-      console.error(`   Open the playground at: http://localhost:${options.port ?? 3000}`);
+    console.error(`3. Build the TypeScript code: npm run build`);
+    if (transport === 'web' || transport === 'streamable-http') {
+      const command = transport === 'web' ? 'start:web' : 'start:http';
+      console.error(`4. Run the server: npm run ${command}`);
+      console.error('   Open the playground URL printed at startup.');
     } else {
-      console.error(`3. Build the TypeScript code: npm run build`);
       console.error(`4. Run the server: npm start`);
       console.error(`   (This runs the built JavaScript code in build/index.js)`);
     }
@@ -638,7 +637,7 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
       );
       console.error(
         toolguardOpts.bearer
-          ? `- Try it: export ${INBOUND_TOKEN_ENV} (or ${INBOUND_TOKENS_ENV}) with the token from .env, then npm run start:guarded`
+          ? `- Try it: set ${INBOUND_TOKEN_ENV} (or ${INBOUND_TOKENS_ENV}) in .env, then npm run start:guarded`
           : `- Try it: npm run start:guarded`
       );
       // Absolute paths: MCP clients start commands from their own working directory.
@@ -653,9 +652,16 @@ async function runGenerator(options: CliOptions & { force?: boolean }) {
       );
       console.error(`- MCP client config: "command": "npx", "args": ${JSON.stringify(clientArgs)}`);
       if (HTTP_TRANSPORTS.includes(transport)) {
-        console.error(
-          `  (start the server first; only calls through toolguard are checked, not direct connections to port ${port})`
-        );
+        console.error('  Start the server first. Only calls through Toolguard are checked.');
+        if (port === 0) {
+          console.error(
+            '  Set TOOLGUARD_PORT to the port printed at startup and replace <TOOLGUARD_PORT> in the client URL.'
+          );
+        } else if (port === undefined) {
+          console.error(
+            '  start:guarded reads PORT (default 3000). Update the client URL if PORT differs.'
+          );
+        }
       } else {
         console.error(
           `  (run npm run build first; either start it from ${absoluteOut} or pass the .env values in the entry's "env": the server loads .env from its working directory)`

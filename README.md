@@ -464,10 +464,14 @@ from `.env` in the entry's `env` object, as above.
 
 For `web` and `streamable-http` servers, build and start the server first (`npm run build`, then
 `npm run start:web` / `npm run start:http`); toolguard connects to its local URL
-(`--transport sse|http --url ...`). With `--inbound-auth bearer` the guarded command sends
-`Authorization: Bearer <token>`: `npm run start:guarded` reads it from the environment the same way
-the server does (the first `MCP_AUTH_TOKENS` entry when you rotate, else `MCP_AUTH_TOKEN`; export it
-first, and use a POSIX shell such as macOS/Linux/WSL), and the client config shows a
+(`--transport sse|http --url ...`). The guard uses the explicit `--port` or reads `PORT` from
+the environment or `.env` (default 3000). With `--port 0`, use the port printed at startup
+for each run, for example `TOOLGUARD_PORT=4123 npm run start:guarded`. Set the same port in
+the MCP client URL when connecting directly through `npx`.
+
+With `--inbound-auth bearer` the guarded command sends `Authorization: Bearer <token>`.
+`npm run start:guarded` reads the first active token from `MCP_AUTH_TOKENS` or
+`MCP_AUTH_TOKEN` in the environment or `.env`, and the client config shows a
 `<MCP_AUTH_TOKEN>` placeholder to replace. The token is never written into generated files. For these transports the policy applies
 only to calls that go through toolguard: a client that connects to the server's own port directly
 skips it, so combine `--toolguard` with `--inbound-auth bearer`.

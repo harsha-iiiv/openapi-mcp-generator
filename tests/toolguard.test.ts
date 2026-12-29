@@ -115,8 +115,8 @@ describe('toolguard policy generation', () => {
       '--url',
       'http://localhost:3000/sse',
     ]);
-    expect(toolguardStartScript('petstore', 'stdio', 3000)).toMatch(/^npm run build && npx -y /);
-    expect(toolguardStartScript('petstore', 'streamable-http', 3000)).toMatch(/^npx -y /);
+    expect(toolguardStartScript('petstore', 'stdio')).toMatch(/^npm run build && npx -y /);
+    expect(toolguardStartScript('petstore', 'streamable-http')).toBe('node build/start-guarded.js');
   });
 
   it('bearer auth: sends the token header without writing the token anywhere', () => {
@@ -125,52 +125,11 @@ describe('toolguard policy generation', () => {
     // stdio has no inbound auth: no header even if asked.
     expect(toolguardRunArgs('petstore', 'stdio', 3000, { bearer: true })).not.toContain('--header');
 
-    const script = toolguardStartScript('petstore', 'streamable-http', 3000, { bearer: true });
-    expect(script).toContain(
-      '--header "Authorization: Bearer ${TOOLGUARD_TOKEN:?export MCP_AUTH_TOKEN or MCP_AUTH_TOKENS (see .env) first}"'
-    );
-    expect(toolguardStartScript('petstore', 'web', 3000)).not.toContain('--header');
-    expect(toolguardStartScript('petstore', 'web', 3000)).not.toContain('TOOLGUARD_TOKEN');
-    // web (SSE) sends the same header (the SDK applies it to the stream and to every POST).
-    expect(toolguardStartScript('petstore', 'web', 3000, { bearer: true })).toContain(
-      '--url http://localhost:3000/sse --header "Authorization: Bearer ${TOOLGUARD_TOKEN:?'
-    );
-
     const policy = generateToolguardPolicy([], 'petstore', 'streamable-http', 3000, {
       bearer: true,
     });
     expect(policy).toContain('"--header","Authorization: Bearer <MCP_AUTH_TOKEN>"');
   });
-
-  it.skipIf(process.platform === 'win32')(
-    'bearer auth: start:guarded picks the token like the server (MCP_AUTH_TOKENS first entry, else MCP_AUTH_TOKEN)',
-    () => {
-      const script = toolguardStartScript('petstore', 'streamable-http', 3000, { bearer: true });
-      // Run everything before `npx` in a real POSIX shell and print the resolved token.
-      const pick = script.slice(0, script.indexOf('; npx '));
-      const resolve = (env: Record<string, string>) =>
-        spawnSync(
-          'sh',
-          [
-            '-c',
-            `${pick}; printf %s "\${TOOLGUARD_TOKEN:?export MCP_AUTH_TOKEN or MCP_AUTH_TOKENS (see .env) first}"`,
-          ],
-          { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', ...env } }
-        );
-      expect(resolve({ MCP_AUTH_TOKENS: 'new,old' }).stdout).toBe('new');
-      expect(resolve({ MCP_AUTH_TOKENS: ' new , old' }).stdout).toBe('new');
-      // Empty entries are skipped, like the server's split/trim/filter.
-      expect(resolve({ MCP_AUTH_TOKENS: ',new' }).stdout).toBe('new');
-      expect(resolve({ MCP_AUTH_TOKENS: ' , ,new' }).stdout).toBe('new');
-      // A token is never glob-expanded.
-      expect(resolve({ MCP_AUTH_TOKENS: '*' }).stdout).toBe('*');
-      expect(resolve({ MCP_AUTH_TOKEN: 'single' }).stdout).toBe('single');
-      expect(resolve({ MCP_AUTH_TOKENS: 'rot', MCP_AUTH_TOKEN: 'ignored' }).stdout).toBe('rot');
-      const none = resolve({});
-      expect(none.status).not.toBe(0);
-      expect(none.stderr).toContain('export MCP_AUTH_TOKEN or MCP_AUTH_TOKENS (see .env) first');
-    }
-  );
 
   it('documents transport-specific limits in the policy header', () => {
     const stdio = generateToolguardPolicy([], 'petstore', 'stdio', 3000);
@@ -259,24 +218,74 @@ describe('--toolguard CLI', () => {
     expect(listAfter(policy, 'tools')).toEqual([]);
   });
 
-  it('streamable-http: guards the local URL on the configured port', () => {
-    const out = path.join(workdir, 'http');
-    generate(out, ['--toolguard', '--transport', 'streamable-http', '--port', '4123']);
+  // Exercise the compiled launcher with an npm stand-in that records its arguments.
+  function guard(out: string, env: Record<string, string>) {
+    const npm = path.join(out, 'record-npm.cjs');
+    fs.writeFileSync(npm, 'console.log(JSON.stringify(process.argv.slice(2)));');
+    return spawnSync(process.execPath, ['build/start-guarded.js'], {
+      cwd: out,
+      encoding: 'utf8',
+      env: { npm_execpath: npm, ...env },
+    });
+  }
+
+  function buildGuard(name: string, options: string[]) {
+    const out = path.join(workdir, name);
+    generate(out, ['--toolguard', ...options]);
     const pkg = JSON.parse(fs.readFileSync(path.join(out, 'package.json'), 'utf8'));
-    expect(pkg.scripts['start:guarded']).toContain(
-      '--transport http --url http://localhost:4123/mcp'
-    );
-    expect(fs.readFileSync(path.join(out, 'toolguard.yaml'), 'utf8')).toContain(
-      'npm run start:http'
-    );
+    expect(pkg.scripts['start:guarded']).toBe('node build/start-guarded.js');
+    execFileSync(process.execPath, [
+      path.join(repoRoot, 'node_modules/typescript/bin/tsc'),
+      '-p',
+      out,
+    ]);
+    return out;
+  }
+
+  it('uses the HTTP server port and token precedence, including .env and rotation', () => {
+    const out = buildGuard('http', ['--transport', 'streamable-http', '--inbound-auth', 'bearer']);
+    expect(guard(out, {}).stderr).toContain('Set MCP_AUTH_TOKEN');
+    expect(guard(out, { MCP_AUTH_TOKEN: 'single' }).stdout).toContain('http://localhost:3000/mcp');
+    fs.writeFileSync(path.join(out, '.env'), 'PORT=4010\nMCP_AUTH_TOKEN=single\n');
+    const fromFile = JSON.parse(guard(out, {}).stdout);
+    expect(fromFile.slice(-4)).toEqual([
+      '--url',
+      'http://localhost:4010/mcp',
+      '--header',
+      'Authorization: Bearer single',
+    ]);
+    for (const tokens of ['new,old', ' new , old', ',new', ' , ,new', '*']) {
+      const run = guard(out, { PORT: '4123', MCP_AUTH_TOKENS: tokens });
+      expect(run.status, run.stderr).toBe(0);
+      const args = JSON.parse(run.stdout);
+      expect(args.slice(0, 5)).toEqual(['exec', '--yes', '--', TOOLGUARD_PACKAGE, 'run']);
+      expect(args.slice(-6)).toEqual([
+        '--transport',
+        'http',
+        '--url',
+        'http://localhost:4123/mcp',
+        '--header',
+        'Authorization: Bearer ' + (tokens === '*' ? '*' : 'new'),
+      ]);
+    }
   });
 
-  it('streamable-http with --inbound-auth bearer: start:guarded reads the token at run time', () => {
-    const out = path.join(workdir, 'http-bearer');
-    generate(out, ['--toolguard', '--transport', 'streamable-http', '--inbound-auth', 'bearer']);
-    const pkg = JSON.parse(fs.readFileSync(path.join(out, 'package.json'), 'utf8'));
-    expect(pkg.scripts['start:guarded']).toContain('for t in $MCP_AUTH_TOKENS;');
-    expect(pkg.scripts['start:guarded']).toContain('Authorization: Bearer ${TOOLGUARD_TOKEN:?');
+  it('keeps an explicit port ahead of PORT for SSE', () => {
+    const out = buildGuard('sse', ['--transport', 'web', '--port', '4567']);
+    const args = JSON.parse(guard(out, { PORT: '4010' }).stdout);
+    expect(args.slice(-4)).toEqual(['--transport', 'sse', '--url', 'http://localhost:4567/sse']);
+  });
+
+  it('requires the bound port for --port 0 and rejects invalid values', () => {
+    const out = buildGuard('ephemeral', ['--transport', 'streamable-http', '--port', '0']);
+    const policy = fs.readFileSync(path.join(out, 'toolguard.yaml'), 'utf8');
+    expect(policy).toContain('http://localhost:<TOOLGUARD_PORT>/mcp');
+    for (const port of ['', '0', '65536', 'invalid']) {
+      const run = guard(out, { PORT: '3000', TOOLGUARD_PORT: port });
+      expect(run.status).not.toBe(0);
+      expect(run.stderr).toContain('Set TOOLGUARD_PORT');
+    }
+    expect(guard(out, { TOOLGUARD_PORT: '43123' }).stdout).toContain('http://localhost:43123/mcp');
   });
 
   it('--force without --toolguard keeps an existing toolguard.yaml but warns it may be stale', () => {

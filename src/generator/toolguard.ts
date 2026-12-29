@@ -71,22 +71,10 @@ export const INBOUND_TOKENS_ENV = 'MCP_AUTH_TOKENS';
 export interface ToolguardRunOptions {
   /** The generated HTTP server requires `Authorization: Bearer <token>` (`--inbound-auth bearer`). */
   bearer?: boolean;
-  /**
-   * Text that stands in for the token in the Authorization header. The token itself is never
-   * written into generated files. Default: a `<MCP_AUTH_TOKEN>` placeholder for docs.
-   */
-  tokenText?: string;
 }
 
-/** The command an MCP client runs to start the guarded server, for docs and next steps. */
-export function toolguardRunArgs(
-  serverName: string,
-  transport: TransportType | string | undefined,
-  port: number,
-  opts: ToolguardRunOptions = {}
-): string[] {
-  const base = [
-    '-y',
+function guardCommand(serverName: string, transport: string | undefined): string[] {
+  const args = [
     TOOLGUARD_PACKAGE,
     'run',
     '--policy',
@@ -94,12 +82,24 @@ export function toolguardRunArgs(
     '--server-id',
     serverName,
   ];
+  if (isHttpTransport(transport))
+    args.push('--transport', transport === 'web' ? 'sse' : 'http', '--url');
+  return args;
+}
+
+/** The command an MCP client runs to start the guarded server, for docs and next steps. */
+export function toolguardRunArgs(
+  serverName: string,
+  transport: TransportType | string | undefined,
+  port: number | undefined,
+  opts: ToolguardRunOptions = {}
+): string[] {
+  const base = ['-y', ...guardCommand(serverName, transport)];
   if (!isHttpTransport(transport)) return [...base, '--', 'node', 'build/index.js'];
-  const url = transport === 'web' ? `http://localhost:${port}/sse` : `http://localhost:${port}/mcp`;
-  const auth = opts.bearer
-    ? ['--header', `Authorization: Bearer ${opts.tokenText ?? `<${INBOUND_TOKEN_ENV}>`}`]
-    : [];
-  return [...base, '--transport', transport === 'web' ? 'sse' : 'http', '--url', url, ...auth];
+  const endpoint = transport === 'web' ? 'sse' : 'mcp';
+  const url = `http://localhost:${port === 0 ? '<TOOLGUARD_PORT>' : (port ?? 3000)}/${endpoint}`;
+  const auth = opts.bearer ? ['--header', `Authorization: Bearer <${INBOUND_TOKEN_ENV}>`] : [];
+  return [...base, url, ...auth];
 }
 
 /**
@@ -110,7 +110,7 @@ export function generateToolguardPolicy(
   tools: McpToolDefinition[],
   serverName: string,
   transport: TransportType | string | undefined,
-  port: number,
+  port: number | undefined,
   opts: Pick<ToolguardRunOptions, 'bearer'> = {}
 ): string {
   const { readOnly, writes, destructive } = classifyTools(tools);
@@ -123,16 +123,22 @@ export function generateToolguardPolicy(
     args.map((a) => (a === 'build/index.js' ? `${projectDir}/build/index.js` : a))
   );
   const startCmd = transport === 'web' ? 'npm run start:web' : 'npm run start:http';
+  const portNote =
+    port === 0
+      ? '# Set TOOLGUARD_PORT to the port printed at startup and replace <TOOLGUARD_PORT> in the client config.\n'
+      : port === undefined
+        ? '# start:guarded reads PORT (default 3000). Update the client URL above if PORT differs.\n'
+        : '';
   const transportNotes = http
     ? `#
 # Build and start the server first (npm run build && ${startCmd}); toolguard connects to its URL.
-# The policy applies only to calls that go through toolguard: a client that connects to the server's
+${portNote}# The policy applies only to calls that go through toolguard: a client that connects to the server's
 # own port directly skips it.${opts.bearer ? '' : ' Use --inbound-auth bearer so a direct connection needs a token.'}
 ${
   opts.bearer
     ? `# The server requires a bearer token: replace <${INBOUND_TOKEN_ENV}> with the value from .env (it is a
 # secret, so keep that client config private). npm run start:guarded reads it from the environment
-# instead, like the server: the first entry of ${INBOUND_TOKENS_ENV}, else ${INBOUND_TOKEN_ENV} (export it first).
+# instead, like the server: the first entry of ${INBOUND_TOKENS_ENV}, else ${INBOUND_TOKEN_ENV}.
 `
     : ''
 }`
@@ -179,45 +185,59 @@ approval:
 `;
 }
 
-/** Quote one argument for the POSIX shell that runs npm scripts. */
-function shellArg(arg: string): string {
-  return /^[\w@%+=:,./-]+$/.test(arg) ? arg : `"${arg.replace(/(["\\`])/g, '\\$1')}"`;
+/**
+ * The server and guard start separately. Resolve the port and bearer credentials
+ * at launch, without passing the contents of the server's .env file to npm.
+ */
+export function generateHttpGuardLauncher(
+  serverName: string,
+  transport: TransportType | string,
+  port: number | undefined,
+  bearer: boolean
+): string {
+  const args = guardCommand(serverName, transport);
+  const endpoint = transport === 'web' ? '/sse' : '/mcp';
+  const portExpression =
+    port === 0
+      ? 'Number(process.env.TOOLGUARD_PORT)'
+      : port === undefined
+        ? 'Number(process.env.PORT ?? fileEnv.PORT) || 3000'
+        : String(port);
+  return `import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { parseEnv } from 'node:util';
+
+const fileEnv: NodeJS.ProcessEnv = existsSync('.env') ? parseEnv(readFileSync('.env', 'utf8')) : {};
+const port = ${portExpression};
+if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  throw new Error('${port === 0 ? 'Set TOOLGUARD_PORT to the port printed by the running server.' : 'Expected a port from 1 to 65535.'}');
 }
 
-/** Shell variable the start script resolves the bearer token into. */
-const SCRIPT_TOKEN_VAR = 'TOOLGUARD_TOKEN';
+const args = ${JSON.stringify(args)};
+args.push('http://localhost:' + port + '${endpoint}');
+${
+  bearer
+    ? `
+const tokens = process.env.MCP_AUTH_TOKENS ?? fileEnv.MCP_AUTH_TOKENS
+  ?? process.env.MCP_AUTH_TOKEN ?? fileEnv.MCP_AUTH_TOKEN ?? '';
+const token = tokens.split(',').map((item) => item.trim()).find(Boolean);
+if (!token) throw new Error('Set MCP_AUTH_TOKEN or MCP_AUTH_TOKENS before starting Toolguard.');
+args.push('--header', 'Authorization: Bearer ' + token);
+`
+    : ''
+}
+const npm = process.env.npm_execpath;
+if (!npm) throw new Error('Start Toolguard with npm run start:guarded.');
+const result = spawnSync(process.execPath, [npm, 'exec', '--yes', '--', ...args], { stdio: 'inherit' });
+if (result.error) throw result.error;
+process.exitCode = result.status ?? 1;
+`;
+}
 
-/**
- * package.json script that runs the server behind mcp-toolguard. With bearer auth the token is read
- * from the environment at run time, never written into package.json. Like the generated server, it
- * uses the first MCP_AUTH_TOKENS entry when that is set (rotation), else MCP_AUTH_TOKEN, and stops
- * with a clear message when neither is set. The script needs a POSIX shell (macOS, Linux, WSL).
- */
 export function toolguardStartScript(
   serverName: string,
-  transport: TransportType | string | undefined,
-  port: number,
-  opts: Pick<ToolguardRunOptions, 'bearer'> = {}
+  transport: TransportType | string | undefined
 ): string {
-  const v = SCRIPT_TOKEN_VAR;
-  const tokenText = `\${${v}:?export ${INBOUND_TOKEN_ENV} or ${INBOUND_TOKENS_ENV} (see .env) first}`;
-  const args = toolguardRunArgs(serverName, transport, port, { ...opts, tokenText });
-  const cmd = ['npx', ...args]
-    .map((a) => (a.includes(tokenText) ? `"${a}"` : shellArg(a)))
-    .join(' ');
-  if (!isHttpTransport(transport)) return `npm run build && ${cmd}`;
-  if (!opts.bearer) return cmd;
-  // First comma-separated MCP_AUTH_TOKENS entry (spaces trimmed, as the server does), else MCP_AUTH_TOKEN.
-  // Mirrors the server: split MCP_AUTH_TOKENS on commas, trim spaces, skip empty entries, take
-  // the first; fall back to MCP_AUTH_TOKEN. `set -f` keeps a token like `a*b` from globbing.
-  const pick = [
-    `${v}=`,
-    'set -f',
-    'IFS=,',
-    `for t in \$${INBOUND_TOKENS_ENV}; do t="\${t#"\${t%%[! ]*}"}"; t="\${t%"\${t##*[! ]}"}"; if [ -n "$t" ]; then ${v}="$t"; break; fi; done`,
-    'unset IFS',
-    'set +f',
-    `${v}="\${${v}:-\$${INBOUND_TOKEN_ENV}}"`,
-  ].join('; ');
-  return `${pick}; ${cmd}`;
+  if (isHttpTransport(transport)) return 'node build/start-guarded.js';
+  return 'npm run build && npx ' + toolguardRunArgs(serverName, transport, undefined).join(' ');
 }
