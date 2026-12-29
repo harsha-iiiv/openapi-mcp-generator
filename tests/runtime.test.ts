@@ -243,7 +243,11 @@ async function connectAll(
   workdir: string,
   name: string,
   spec: OpenAPIV3.Document,
-  options: { args?: string[]; env?: Record<string, string>; onLog?: (data: Buffer) => void } = {}
+  options: {
+    args?: string[];
+    env?: Record<string, string>;
+    onLog?: (label: string, data: Buffer) => void;
+  } = {}
 ): Promise<AnyClient[]> {
   const specPath = writeSpec(workdir, spec);
   const env = options.env ?? {};
@@ -264,13 +268,15 @@ async function connectAll(
   };
   const nodeLegacy = new Client({ name: 'runtime-test', version: '1.0.0' });
   const transport = new StdioClientTransport(stdioParams);
-  if (options.onLog) transport.stderr?.on('data', options.onLog);
+  transport.stderr?.on('data', (data) => options.onLog?.('node/2025', data));
   await nodeLegacy.connect(transport);
   const nodeModern = new ModernClient(
     { name: 'runtime-test', version: '1.0.0' },
     { versionNegotiation: { mode: { pin: '2026-07-28' } } }
   );
-  await nodeModern.connect(new ModernStdioTransport(stdioParams));
+  const modernTransport = new ModernStdioTransport(stdioParams);
+  modernTransport.stderr?.on('data', (data) => options.onLog?.('node/2026-07-28', data));
+  await nodeModern.connect(modernTransport);
 
   const workerDir = path.join(workdir, `${name}-worker`);
   generate(specPath, workerDir, ['--transport', 'cloudflare-worker', ...(options.args ?? [])]);
@@ -935,7 +941,7 @@ describe('structured output', () => {
 
 describe('upstream limits and logging', () => {
   let clients: AnyClient[] = [];
-  let logs = '';
+  const logs = new Map<string, string>();
 
   beforeAll(async () => {
     const spec = featureSpec(upstream.url);
@@ -978,8 +984,8 @@ describe('upstream limits and logging', () => {
         OVERSIZED_CLIENT_ID: 'canary-id',
         OVERSIZED_CLIENT_SECRET: 'canary-secret',
       },
-      onLog: (chunk) => {
-        logs += chunk.toString();
+      onLog: (label, chunk) => {
+        logs.set(label, (logs.get(label) ?? '') + chunk.toString());
       },
     });
   }, 120_000);
@@ -1031,26 +1037,40 @@ describe('upstream limits and logging', () => {
     }
   });
 
-  it('logs correlated outcomes without URLs, request data, credentials or error bodies', async () => {
+  it('redacts HTTP failures on all targets and correlates both Node stderr streams', async () => {
     for (const client of clients) {
-      const result = await client.callTool('privateCall', {
-        id: 'canary-path',
-        search: 'canary-query',
-        'X-Key': 'canary-header',
-        requestBody: 'canary-body',
-      });
-      expect(result.isError, client.label).toBe(true);
-      expect(textOf(result), client.label).toContain('403');
-      expect(textOf(result), client.label).not.toContain('canary');
+      const worker = client.label.startsWith('worker/');
+      const errors = worker ? vi.spyOn(console, 'error') : undefined;
+      try {
+        const result = await client.callTool('privateCall', {
+          id: 'canary-path',
+          search: 'canary-query',
+          'X-Key': 'canary-header',
+          requestBody: 'canary-body',
+        });
+        expect(result.isError, client.label).toBe(true);
+        expect(textOf(result), client.label).toContain('403');
+        expect(textOf(result), client.label).not.toContain('canary');
+        if (errors) {
+          // Workers return the HTTP status without writing an error to the console.
+          expect(errors, client.label).not.toHaveBeenCalled();
+          continue;
+        }
+        await vi.waitFor(() =>
+          expect(logs.get(client.label), client.label).toContain('"tool":"privateCall"')
+        );
+        const output = logs.get(client.label)!;
+        expect(output, client.label).not.toContain('canary');
+        expect(output, client.label).not.toContain(upstream.url);
+        const entry = output.split('\n').find((line) => line.includes('"tool":"privateCall"'))!;
+        expect(JSON.parse(entry), client.label).toMatchObject({
+          requestId: expect.stringMatching(/^[\da-f-]{36}$/),
+          durationMs: expect.any(Number),
+          outcome: 'error',
+        });
+      } finally {
+        errors?.mockRestore();
+      }
     }
-    await vi.waitFor(() => expect(logs).toContain('"tool":"privateCall"'));
-    expect(logs).not.toContain('canary');
-    expect(logs).not.toContain(upstream.url);
-    const entry = logs.split('\n').find((line) => line.includes('"tool":"privateCall"'))!;
-    expect(JSON.parse(entry)).toMatchObject({
-      requestId: expect.stringMatching(/^[\da-f-]{36}$/),
-      durationMs: expect.any(Number),
-      outcome: 'error',
-    });
   });
 });
