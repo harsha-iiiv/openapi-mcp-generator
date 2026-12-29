@@ -200,7 +200,7 @@ export function getToolAnnotations(method: string, operation: object): McpToolAn
 
 /**
  * Output schema for an operation: the schema of its first (lowest) 2xx response
- * with `application/json` content, mapped as a response (writeOnly properties
+ * with JSON content, mapped as a response (writeOnly properties
  * dropped). Only object schemas qualify, because MCP structured content is a
  * JSON object.
  */
@@ -208,9 +208,7 @@ export function getOutputSchema(operation: OpenAPIV3.OperationObject): JSONSchem
   for (const [status, responseOrRef] of Object.entries(operation.responses ?? {})) {
     if (!/^2(\d\d|XX)$/i.test(status)) continue;
     const response = responseOrRef as OpenAPIV3.ResponseObject;
-    const mediaType = Object.entries(response?.content ?? {}).find(([type]) =>
-      /^application\/json\b/i.test(type)
-    )?.[1];
+    const mediaType = findJsonContent(response?.content)?.[1];
     if (!mediaType?.schema) continue;
     const mapped = mapOpenApiSchemaToJsonSchema(mediaType.schema, { direction: 'response' });
     return typeof mapped === 'object' && mapped.type === 'object' ? mapped : undefined;
@@ -230,11 +228,9 @@ export function getToolTitle(operation: object): string | undefined {
 }
 
 /**
- * Picks the request body media type whose schema becomes the tool's
- * `requestBody` argument: exact `application/json` when it declares a schema,
- * otherwise the first other JSON media type that does.
+ * Prefer an exact application/json schema over other JSON media types.
  */
-function findJsonRequestContent(
+function findJsonContent(
   content: OpenAPIV3.RequestBodyObject['content'] | undefined
 ): [string, OpenAPIV3.MediaTypeObject] | undefined {
   if (!content) return undefined;
@@ -347,10 +343,8 @@ export function extractToolsFromApi(
         operation.description || operation.summary || `Executes ${method.toUpperCase()} ${path}`;
 
       // Generate input schema and extract parameters
-      const { inputSchema, parameters, requestBodyContentType } = generateInputSchemaAndDetails(
-        operation,
-        pathItem.parameters
-      );
+      const { inputSchema, parameters, requestBodyContentType, rawJsonBody } =
+        generateInputSchemaAndDetails(operation, pathItem.parameters);
 
       // Extract parameter details for execution
       const executionParameters = parameters.map(toExecutionParameter);
@@ -380,6 +374,7 @@ export function extractToolsFromApi(
         parameters,
         executionParameters,
         requestBodyContentType,
+        ...(rawJsonBody && { rawJsonBody }),
         securityRequirements,
         ...(serverUrl !== undefined && { serverUrl }),
         operationId: originalOperationId,
@@ -400,6 +395,7 @@ export function extractToolsFromApi(
  */
 export function toExecutionParameter(param: OpenAPIV3.ParameterObject): ExecutionParameter {
   const entry: ExecutionParameter = { name: param.name, in: param.in };
+  if (findJsonContent(param.content)) return { ...entry, jsonContent: true };
   const defaultStyle = param.in === 'path' || param.in === 'header' ? 'simple' : 'form';
   const style = param.style ?? defaultStyle;
   const defaultExplode = style === 'form';
@@ -423,6 +419,7 @@ export function generateInputSchemaAndDetails(
   inputSchema: JSONSchema7 | boolean;
   parameters: OpenAPIV3.ParameterObject[];
   requestBodyContentType?: string;
+  rawJsonBody?: boolean;
 } {
   const properties: { [key: string]: JSONSchema7 | boolean } = {};
   const required: string[] = [];
@@ -454,9 +451,10 @@ export function generateInputSchemaAndDetails(
   });
 
   allParameters.forEach((param) => {
-    if (!param.name || !param.schema) return;
+    const schema = param.schema ?? findJsonContent(param.content)?.[1].schema;
+    if (!param.name || !schema) return;
 
-    const paramSchema = mapOpenApiSchemaToJsonSchema(param.schema as OpenAPIV3.SchemaObject, {
+    const paramSchema = mapOpenApiSchemaToJsonSchema(schema, {
       direction: 'request',
     });
     if (typeof paramSchema === 'object') {
@@ -469,10 +467,11 @@ export function generateInputSchemaAndDetails(
 
   // Process request body (if present)
   let requestBodyContentType: string | undefined = undefined;
+  let rawJsonBody = false;
 
   if (operation.requestBody) {
     const opRequestBody = operation.requestBody as OpenAPIV3.RequestBodyObject;
-    const jsonEntry = findJsonRequestContent(opRequestBody.content);
+    const jsonEntry = findJsonContent(opRequestBody.content);
     const jsonContent = jsonEntry?.[1];
     const firstContent = opRequestBody.content
       ? Object.entries(opRequestBody.content)[0]
@@ -497,6 +496,7 @@ export function generateInputSchemaAndDetails(
     } else if (firstContent) {
       const [contentType] = firstContent;
       requestBodyContentType = contentType;
+      rawJsonBody = JSON_MEDIA_TYPE.test(contentType);
 
       properties['requestBody'] = {
         type: 'string',
@@ -514,7 +514,12 @@ export function generateInputSchemaAndDetails(
     ...(required.length > 0 && { required }),
   };
 
-  return { inputSchema, parameters: allParameters, requestBodyContentType };
+  return {
+    inputSchema,
+    parameters: allParameters,
+    requestBodyContentType,
+    ...(rawJsonBody && { rawJsonBody }),
+  };
 }
 
 /** Keywords whose value is a single subschema. */

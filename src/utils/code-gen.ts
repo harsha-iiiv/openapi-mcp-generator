@@ -3,7 +3,7 @@
  */
 import { McpToolDefinition } from '../types/index.js';
 import { OpenAPIV3 } from 'openapi-types';
-import { sanitizeForTemplate } from './helpers.js';
+import { JSON_MEDIA_TYPE, sanitizeForTemplate } from './helpers.js';
 
 /**
  * Generates the tool definition map code
@@ -69,6 +69,9 @@ export function generateToolDefinitionMap(
       const titleLine =
         tool.title !== undefined ? `\n    title: ${JSON.stringify(tool.title)},` : '';
       const annotationsString = JSON.stringify(tool.annotations ?? {});
+      const rawBodyLine = tool.rawJsonBody ? '\n    rawJsonBody: true,' : '';
+      const serverUrlLine =
+        tool.serverUrl !== undefined ? `\n    serverUrl: ${JSON.stringify(tool.serverUrl)},` : '';
       const outputSchemaLine =
         tool.outputSchema !== undefined
           ? `,\n    outputSchema: ${JSON.stringify(tool.outputSchema)}`
@@ -83,7 +86,7 @@ export function generateToolDefinitionMap(
     method: "${tool.method}",
     pathTemplate: ${JSON.stringify(tool.pathTemplate)},
     executionParameters: ${execParamsString},
-    requestBodyContentType: ${tool.requestBodyContentType ? JSON.stringify(tool.requestBodyContentType) : 'undefined'},${tool.serverUrl !== undefined ? `\n    serverUrl: ${JSON.stringify(tool.serverUrl)},` : ''}
+    requestBodyContentType: ${JSON.stringify(tool.requestBodyContentType)},${rawBodyLine}${serverUrlLine}
     securityRequirements: ${securityReqsString},
     tags: ${tagsString},
     deprecated: ${tool.deprecated ? 'true' : 'false'},
@@ -101,9 +104,25 @@ export function withoutOutputSchemas(tools: McpToolDefinition[]): McpToolDefinit
   return tools.map(({ outputSchema: _outputSchema, ...tool }) => tool);
 }
 
-/** Generates the path and header parameter serializer shared by Node and Workers. */
-export function generatePathAndHeaderSerializationCode(): string {
+/** Request serialization shared by Node and Workers. */
+export function generateRequestSerializationCode(): string {
   return `
+const JSON_MEDIA_TYPE = ${JSON_MEDIA_TYPE};
+
+function serializeRequestBody(value: unknown, contentType: string, rawJsonBody = false): string {
+  if (!JSON_MEDIA_TYPE.test(contentType)) return String(value);
+  if (rawJsonBody && typeof value === 'string') {
+    // Preserve serialized documents exactly, including numbers outside JS's safe integer range.
+    try {
+      JSON.parse(value);
+      return value;
+    } catch {
+      // A plain string is also a valid value for an unconstrained JSON body.
+    }
+  }
+  return JSON.stringify(value);
+}
+
 /** Serializes a primitive, array, or flat object using its OpenAPI style and explode options. */
 function serializePathOrHeaderParameter(
   parameter: McpToolDefinition['executionParameters'][number],
@@ -138,6 +157,8 @@ function serializePathOrHeaderParameter(
     parts = [encode(value)];
   }
 
+  // RFC 6570 §2.3 treats an empty collection as undefined. A single empty item still expands.
+  if (parts.length === 0) return '';
   if (style === 'label') return '.' + parts.join(explode ? '.' : ',');
   if (style === 'matrix') {
     const key = encode(name);

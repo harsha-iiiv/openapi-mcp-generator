@@ -187,8 +187,15 @@ interface McpToolDefinition {
   method: string; // get, post, ...
   pathTemplate: string; // e.g. /pet/{petId}
   parameters: OpenAPIV3.ParameterObject[];
-  executionParameters: { name: string; in: string }[];
+  executionParameters: {
+    name: string;
+    in: string;
+    style?: string;
+    explode?: boolean;
+    jsonContent?: boolean;
+  }[];
   requestBodyContentType?: string;
+  rawJsonBody?: boolean; // schema-less JSON body accepting serialized text
   serverUrl?: string; // operation or path-item server, variables resolved
   baseUrl?: string; // set by getToolsFromOpenApi: the baseUrl option or root server, else ''
   securityRequirements: OpenAPIV3.SecurityRequirementObject[];
@@ -196,7 +203,7 @@ interface McpToolDefinition {
   tags?: string[];
   deprecated?: boolean;
   annotations?: McpToolAnnotations; // readOnlyHint, destructiveHint, idempotentHint, openWorldHint
-  outputSchema?: JSONSchema7; // lowest 2xx application/json response, when it is an object
+  outputSchema?: JSONSchema7; // lowest 2xx JSON response, when it is an object
 }
 ```
 
@@ -409,8 +416,12 @@ scheme declares a client credentials flow.
           destructiveHint: false # a soft delete
   ```
 
+- **JSON inputs.** Parameters with a JSON schema under `content` travel as one JSON value.
+  For a JSON body without a schema, supply serialized JSON text. A body declared as
+  `type: string` always travels as a JSON string.
 - **Structured output:** a JSON response that is an object is also returned as `structuredContent`.
-  With `--output-schema`, each tool declares the schema of its lowest 2xx `application/json` response
+  With `--output-schema`, each tool declares the schema of its lowest 2xx JSON response
+  (including `application/*+json` media types)
   as `outputSchema` (object schemas only, `writeOnly` properties removed) and every response is
   validated against it; a response that does not match becomes a tool error that still shows the raw
   body. Leave it off if your spec does not describe real responses accurately.
@@ -435,10 +446,10 @@ npm run start:guarded
 The generator writes a `toolguard.yaml` built from the tools it generated:
 
 - **Allow-list:** only the generated tools. A tool the server was not built with is hidden, and calls
-  to it are blocked.
+  to it are blocked. If filtering removes every tool, the policy denies all tools.
 - **Human approval for writes:** every tool that is not read-only (POST, PUT, PATCH and DELETE by
   default, or as set by `x-mcp-annotations`) returns `APPROVAL REQUIRED … approve <id>`. Run
-  `npx mcp-toolguard-cli@0.2 approve <id>` and the identical call then goes through once.
+  `npx mcp-toolguard-cli@0.2.0 approve <id>` and the identical call then goes through once.
   Read-only tools run without asking.
 - **Destructive tools** are listed in a commented `deny:` line: uncomment it to forbid them instead.
 
@@ -452,7 +463,7 @@ in the header of `toolguard.yaml`):
       "command": "npx",
       "args": [
         "-y",
-        "mcp-toolguard-cli@0.2",
+        "mcp-toolguard-cli@0.2.0",
         "run",
         "--policy",
         "/abs/path/petstore-mcp/toolguard.yaml",
@@ -474,24 +485,21 @@ Run `npm run build` once before your client starts this entry: it runs `build/in
 entry from the project directory (if your client supports a working directory) or pass the values
 from `.env` in the entry's `env` object, as above.
 
-For `web` and `streamable-http` servers, build and start the server first (`npm run build`, then
-`npm run start:web` / `npm run start:http`); toolguard connects to its local URL
-(`--transport sse|http --url ...`). The guard uses the explicit `--port` or reads `PORT` from
-the environment or `.env` (default 3000). With `--port 0`, use the port printed at startup
-for each run, for example `TOOLGUARD_PORT=4123 npm run start:guarded`. Set the same port in
-the MCP client URL when connecting directly through `npx`.
+For `web` and `streamable-http`, the generated project installs `mcp-toolguard-cli@0.2.0`.
+Build and start the server first (`npm run build`, then `npm run start:web` or `npm run start:http`).
+Point your MCP client at `node /abs/path/to/project/build/start-guarded.js` or run
+`npm run start:guarded` from the project. The launcher reads the explicit `--port` or
+`PORT` from the environment or project `.env` (default 3000). For `--port 0`, set
+`TOOLGUARD_PORT` in the launcher's environment to the port printed by the running server.
 
-With `--inbound-auth bearer` the guarded command sends `Authorization: Bearer <token>`.
-`npm run start:guarded` reads the first active token from `MCP_AUTH_TOKENS` or
-`MCP_AUTH_TOKEN` in the environment or `.env`, and the client config shows a
-`<MCP_AUTH_TOKEN>` placeholder to replace. The token is never written into generated files. For these transports the policy applies
-only to calls that go through toolguard: a client that connects to the server's own port directly
-skips it, so combine `--toolguard` with `--inbound-auth bearer`.
+Use `--inbound-auth bearer` to protect the server's own endpoint. Only calls through
+Toolguard receive policy checks. The HTTP launcher reads the first active token from
+`MCP_AUTH_TOKENS` or `MCP_AUTH_TOKEN` and passes it directly to Toolguard in memory.
+Keep the token in the environment or the generated project's private `.env` file.
 
 `--toolguard` is ignored with a warning for the `cloudflare-worker` target and with `--generate-lib`
 (a library build does not start a server). Regenerating with `--force` but without `--toolguard`
-leaves an existing `toolguard.yaml` in place and warns that its allow-list may be outdated. The flag adds no dependency to the generator or to
-the generated project: toolguard runs through `npx`. Set `mode: monitor` in `toolguard.yaml` to log
+leaves an existing `toolguard.yaml` in place and warns that its allow-list may be outdated. The stdio guard runs through `npx`. Set `mode: monitor` in `toolguard.yaml` to log
 and warn without blocking while you try it.
 
 ---

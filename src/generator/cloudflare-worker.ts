@@ -12,14 +12,13 @@
 import { OpenAPIV3 } from 'openapi-types';
 import { InboundAuthMode, McpToolDefinition } from '../types/index.js';
 import {
-  generatePathAndHeaderSerializationCode,
+  generateRequestSerializationCode,
   generateSchemaValidationCode,
   generateServerUrlResolutionCode,
   generateToolDefinitionMap,
   withoutOutputSchemas,
 } from '../utils/code-gen.js';
 import { generateWorkerPlaygroundModule } from './playground.js';
-import { JSON_MEDIA_TYPE } from '../utils/helpers.js';
 
 /** A single generated file, relative to the output project root. */
 export interface GeneratedFile {
@@ -109,8 +108,9 @@ export interface McpToolDefinition {
   inputSchema: any;
   method: string;
   pathTemplate: string;
-  executionParameters: { name: string; in: string; style?: string; explode?: boolean }[];
+  executionParameters: { name: string; in: string; style?: string; explode?: boolean; jsonContent?: boolean }[];
   requestBodyContentType?: string;
+  rawJsonBody?: boolean;
   serverUrl?: string;
   securityRequirements: any[];
   tags: string[];
@@ -402,7 +402,7 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 const DEFAULT_BASE_URL = ${JSON.stringify(input.baseUrl)};
-${generatePathAndHeaderSerializationCode()}
+${generateRequestSerializationCode()}
 
 /**
  * Expands one query or cookie parameter into name/value pairs following its
@@ -449,10 +449,11 @@ async function executeApiTool(
     let pathName = def.pathTemplate;
     const queryPairs: [string, string][] = [];
     const cookiePairs: [string, string][] = [];
+    const headers: Record<string, string> = { accept: 'application/json' };
     let bodyArg: unknown;
 
     for (const p of def.executionParameters) {
-      const value = args[p.name];
+      const value = p.jsonContent ? JSON.stringify(args[p.name]) : args[p.name];
       if (value === undefined || value === null) continue;
       if (p.in === 'path') {
         pathName = pathName.replaceAll('{' + p.name + '}', serializePathOrHeaderParameter(p, value));
@@ -462,7 +463,7 @@ async function executeApiTool(
       } else if (p.in === 'cookie') {
         cookiePairs.push(...serializeParameter(p.name, value, p.style, p.explode));
       } else if (p.in === 'header') {
-        // collected below into headers
+        headers[p.name] = serializePathOrHeaderParameter(p, value);
       }
     }
     if ('requestBody' in args) bodyArg = (args as { requestBody?: unknown }).requestBody;
@@ -489,13 +490,6 @@ async function executeApiTool(
     const url = new URL(baseUrl + pathName);
     for (const [name, value] of queryPairs) url.searchParams.append(name, value);
 
-    const headers: Record<string, string> = { accept: 'application/json' };
-    for (const p of def.executionParameters) {
-      const value = args[p.name];
-      if (p.in === 'header' && value != null) {
-        headers[p.name] = serializePathOrHeaderParameter(p, value);
-      }
-    }
     // Cookie parameters share one Cookie header; an apiKey cookie credential is added to it below.
     if (cookiePairs.length > 0) {
       headers['cookie'] = cookiePairs
@@ -506,9 +500,7 @@ async function executeApiTool(
     let body: string | undefined;
     if (bodyArg !== undefined && def.requestBodyContentType) {
       headers['content-type'] = def.requestBodyContentType;
-      body = ${JSON_MEDIA_TYPE}.test(def.requestBodyContentType)
-        ? JSON.stringify(bodyArg)
-        : String(bodyArg);
+      body = serializeRequestBody(bodyArg, def.requestBodyContentType, def.rawJsonBody);
     }
 
     // Upstream credentials: OR across requirement objects, AND within one (see upstream-auth.ts).
@@ -547,13 +539,13 @@ async function executeApiTool(
         content: [{ type: 'text', text: \`Upstream API error \${response.status}: \${text}\` }],
       };
     }
-    const pretty = contentType.includes('json')
+    const pretty = JSON_MEDIA_TYPE.test(contentType)
       ? safePrettyJson(text)
       : text;
 
     // A JSON object response is also returned as structuredContent (text unchanged).
     let structuredContent: Record<string, unknown> | undefined;
-    if (contentType.includes('json')) {
+    if (JSON_MEDIA_TYPE.test(contentType)) {
       try {
         const parsed: unknown = JSON.parse(text);
         if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {

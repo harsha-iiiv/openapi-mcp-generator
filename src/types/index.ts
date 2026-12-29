@@ -28,6 +28,8 @@ export interface ExecutionParameter {
   in: string;
   style?: string;
   explode?: boolean;
+  /** Encode a Parameter Object's JSON content as a single value. */
+  jsonContent?: boolean;
 }
 
 /**
@@ -104,7 +106,7 @@ export interface CliOptions {
   /** Drop these operations (operationId or generated tool name). Wins over inclusions. */
   excludeOperations?: string[];
   /**
-   * Declare each tool's outputSchema from its first 2xx application/json response
+   * Declare each tool's outputSchema from its first 2xx JSON response
    * schema (object schemas only) and validate responses against it. Default false.
    */
   outputSchema?: boolean;
@@ -153,6 +155,8 @@ export interface McpToolDefinition {
   executionParameters: ExecutionParameter[];
   /** Content type for request body, if applicable */
   requestBodyContentType?: string;
+  /** A schema-less JSON body accepts serialized JSON text. */
+  rawJsonBody?: boolean;
   /**
    * Server URL declared on the operation or its path item (variables resolved).
    * Absolute URLs replace the base URL; relative ones resolve against it.
@@ -176,7 +180,7 @@ export interface McpToolDefinition {
   /** Behavior hints derived from the HTTP method, overridable with `x-mcp-annotations` */
   annotations?: McpToolAnnotations;
   /**
-   * JSON Schema of the first (lowest) 2xx `application/json` response, when it describes
+   * JSON Schema of the first (lowest) 2xx JSON response, when it describes
    * an object (writeOnly properties removed). Generated servers declare it as the
    * tool's outputSchema only with --output-schema.
    */

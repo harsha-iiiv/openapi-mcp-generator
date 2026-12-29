@@ -92,6 +92,42 @@ function serializationSpec(upstream: string): OpenAPIV3.Document {
       },
     },
     paths: {
+      '/filtered': {
+        get: {
+          operationId: 'filteredItems',
+          parameters: [
+            {
+              name: 'filter',
+              in: 'query',
+              required: true,
+              content: { 'application/json': { schema: stringObject } },
+            },
+          ],
+          responses: { '200': { description: 'ok' } },
+        },
+      },
+      '/items{labels}/colors{matrix}': {
+        get: {
+          operationId: 'emptyCollections',
+          parameters: [
+            {
+              name: 'labels',
+              in: 'path',
+              required: true,
+              style: 'label',
+              schema: { oneOf: [stringArray, stringObject] },
+            },
+            {
+              name: 'matrix',
+              in: 'path',
+              required: true,
+              style: 'matrix',
+              schema: { oneOf: [stringArray, stringObject] },
+            },
+          ],
+          responses: { '200': { description: 'ok' } },
+        },
+      },
       ['/path/' + pathParameters.map(({ name }) => `{${name}}`).join('/')]: {
         get: {
           operationId: 'pathParameters',
@@ -310,6 +346,20 @@ describe('execution metadata', () => {
 });
 
 describe('query parameter serialization', () => {
+  it('requires JSON content parameters and sends each as one JSON value', async () => {
+    for (const { label, call } of targets) {
+      const before = upstream.requests.length;
+      const missing = await call('filteredItems', {});
+      expect(missing.isError, label).toBe(true);
+      expect(upstream.requests.length, label).toBe(before);
+      const filter = { color: 'red & blue', size: 'large' };
+      const seen = await lastRequest(call, label, 'filteredItems', { filter });
+      expect([...new URLSearchParams(seen.rawQuery)], label).toEqual([
+        ['filter', JSON.stringify(filter)],
+      ]);
+    }
+  });
+
   it('repeats the key for arrays by default (form, explode true)', async () => {
     for (const { label, call } of targets) {
       const seen = await lastRequest(call, label, 'listItems', { tag: ['red', 'blue'] });
@@ -349,6 +399,20 @@ describe('query parameter serialization', () => {
 });
 
 describe('path parameter serialization', () => {
+  it.each([
+    { value: [], expected: '/items/colors' },
+    { value: {}, expected: '/items/colors' },
+    { value: [''], expected: '/items./colors;matrix' },
+  ])('expands label and matrix collections to $expected', async ({ value, expected }) => {
+    for (const { label, call } of targets) {
+      const seen = await lastRequest(call, label, 'emptyCollections', {
+        labels: value,
+        matrix: value,
+      });
+      expect.soft(seen.path, label).toBe(expected);
+    }
+  });
+
   it.each([
     {
       shape: 'primitives',

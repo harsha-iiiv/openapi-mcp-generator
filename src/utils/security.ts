@@ -1,9 +1,8 @@
 /**
  * Security handling utilities for OpenAPI to MCP generator
  */
-import { JSON_MEDIA_TYPE } from './helpers.js';
 import { OpenAPIV3 } from 'openapi-types';
-import { generatePathAndHeaderSerializationCode } from './code-gen.js';
+import { generateRequestSerializationCode } from './code-gen.js';
 
 /**
  * Get environment variable name for a security scheme
@@ -730,7 +729,7 @@ async function resolveSecurityRequirements(
   // Generate complete execute API tool function
   return `
 ${insecurePreamble}${oauth2TokenAcquisitionCode}${securityResolutionHelpers}
-${generatePathAndHeaderSerializationCode()}
+${generateRequestSerializationCode()}
 
 /**
  * Expands one query or cookie parameter into name/value pairs following its
@@ -793,7 +792,8 @@ async function executeApiTool(
 
     // Apply parameters to the URL path, query, headers, or cookies
     definition.executionParameters.forEach((param) => {
-        const value = validatedArgs[param.name];
+        const input = validatedArgs[param.name];
+        const value = param.jsonContent ? JSON.stringify(input) : input;
         if (typeof value !== 'undefined' && value !== null) {
             if (param.in === 'path') {
                 urlPath = urlPath.replaceAll('{' + param.name + '}', serializePathOrHeaderParameter(param, value));
@@ -828,10 +828,7 @@ async function executeApiTool(
 
     // Handle request body if needed
     if (definition.requestBodyContentType && typeof validatedArgs['requestBody'] !== 'undefined') {
-        const body = validatedArgs['requestBody'];
-        requestBodyData = ${JSON_MEDIA_TYPE}.test(definition.requestBodyContentType)
-            ? JSON.stringify(body)
-            : String(body);
+        requestBodyData = serializeRequestBody(validatedArgs['requestBody'], definition.requestBodyContentType, definition.rawJsonBody);
         headers['content-type'] = definition.requestBodyContentType;
     }
 ${forwardedHeadersCode}${customAuthCall}${builtinAuthGuardOpen}${securityCode}${builtinAuthGuardClose}
@@ -871,7 +868,7 @@ ${headerPassthroughCode}
     const contentType = String(response.headers['content-type'] ?? '').toLowerCase();
     
     // Handle JSON responses
-    if (contentType.includes('application/json') && typeof response.data === 'object' && response.data !== null) {
+    if (JSON_MEDIA_TYPE.test(contentType) && typeof response.data === 'object' && response.data !== null) {
          try { 
              responseText = JSON.stringify(response.data, null, 2); 
          } catch (e) { 
@@ -895,7 +892,7 @@ ${headerPassthroughCode}
 
     // A JSON object response is also returned as structuredContent (text unchanged).
     const structuredContent =
-        contentType.includes('application/json') &&
+        JSON_MEDIA_TYPE.test(contentType) &&
         typeof response.data === 'object' && response.data !== null && !Array.isArray(response.data)
             ? (response.data as Record<string, unknown>)
             : undefined;

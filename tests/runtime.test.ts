@@ -72,7 +72,10 @@ function startUpstream(): Promise<Upstream> {
       };
       requests.push(record);
       const echo = { method: record.method, path: record.path, query: record.query, body };
-      if (url.pathname.startsWith('/text')) {
+      if (url.pathname === '/vendor') {
+        res.writeHead(200, { 'content-type': 'Application/Vnd.Api+JSON; charset=utf-8' });
+        res.end(JSON.stringify(echo));
+      } else if (url.pathname.startsWith('/text')) {
         res.writeHead(200, { 'content-type': 'text/plain' });
         res.end('plain text');
       } else if (url.pathname.startsWith('/list')) {
@@ -394,6 +397,16 @@ describe('request body encoding', () => {
     { name: 'vendorObject', media: 'application/vnd.api+json', value: { x: 1 } },
     { name: 'vendorString', media: 'application/vnd.api+json', value: 'hello' },
     { name: 'mixedCase', media: 'Application/JSON', value: 'true' },
+    { name: 'rawDocument', media: 'application/json', value: '{"x":1}', noSchema: true, raw: true },
+    {
+      name: 'rawVendor',
+      media: 'application/vnd.api+json',
+      value: '[1,2]',
+      noSchema: true,
+      raw: true,
+    },
+    { name: 'rawText', media: 'application/json', value: 'hello', noSchema: true },
+    { name: 'typedText', media: 'application/json', value: '{"x":1}' },
     { name: 'vendorBoolean', media: 'application/problem+json', value: false },
     { name: 'parameterized', media: 'application/json; charset=utf-8', value: 42 },
     { name: 'sequence', media: 'Application/JSON-SEQ', value: '\u001e1\n', raw: true },
@@ -409,7 +422,7 @@ describe('request body encoding', () => {
       servers: [{ url: upstream.url }],
       paths: {},
     };
-    for (const { name, media, value } of cases) {
+    for (const { name, media, value, noSchema } of cases) {
       const schema: OpenAPIV3.SchemaObject =
         typeof value === 'object'
           ? { type: 'object' }
@@ -417,7 +430,7 @@ describe('request body encoding', () => {
       spec.paths['/' + name] = {
         post: {
           operationId: name,
-          requestBody: { required: true, content: { [media]: { schema } } },
+          requestBody: { required: true, content: { [media]: noSchema ? {} : { schema } } },
           responses: { '200': { description: 'ok' } },
         },
       };
@@ -725,8 +738,8 @@ describe('structured output', () => {
       secret: { type: 'string', writeOnly: true },
     },
   };
-  const json = (schema: object) => ({
-    '200': { description: 'ok', content: { 'application/json': { schema } } },
+  const json = (schema: object, media = 'application/json') => ({
+    '200': { description: 'ok', content: { [media]: { schema } } },
   });
   const outputSpec = (): OpenAPIV3.Document =>
     ({
@@ -739,6 +752,12 @@ describe('structured output', () => {
             operationId: 'getObject',
             parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
             responses: json({ ...echoSchema, required: ['method', 'path', 'secret'] }),
+          },
+        },
+        '/vendor': {
+          get: {
+            operationId: 'getVendor',
+            responses: json(echoSchema, 'application/vnd.api+json'),
           },
         },
         '/mismatch': {
@@ -819,6 +838,7 @@ describe('structured output', () => {
           },
         });
         expect(byName.getMismatch.outputSchema, client.label).toBeDefined();
+        expect(byName.getVendor.outputSchema, client.label).toEqual(byName.getObject.outputSchema);
         // Array responses cannot be structured content, so no schema is declared.
         expect(byName.getList.outputSchema, client.label).toBeUndefined();
       }
@@ -829,6 +849,11 @@ describe('structured output', () => {
         const ok = await client.callTool('getObject', { id: 'b2' });
         expect(ok.isError ?? false, client.label).toBe(false);
         expect(ok.structuredContent, client.label).toMatchObject({ path: '/objects/b2' });
+
+        const vendor = await client.callTool('getVendor', {});
+        expect(vendor.isError ?? false, client.label).toBe(false);
+        expect(vendor.structuredContent, client.label).toMatchObject({ path: '/vendor' });
+        expect(textOf(vendor), client.label).toContain('"path": "/vendor"');
 
         const mismatch = await client.callTool('getMismatch', {});
         expect(mismatch.isError, client.label).toBe(true);

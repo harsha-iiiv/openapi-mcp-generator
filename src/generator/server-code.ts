@@ -190,8 +190,9 @@ interface McpToolDefinition {
     inputSchema: any;
     method: string;
     pathTemplate: string;
-    executionParameters: { name: string, in: string, style?: string, explode?: boolean }[];
+    executionParameters: { name: string, in: string, style?: string, explode?: boolean, jsonContent?: boolean }[];
     requestBodyContentType?: string;
+    rawJsonBody?: boolean;
     serverUrl?: string;
     securityRequirements: any[];
     tags?: string[];
