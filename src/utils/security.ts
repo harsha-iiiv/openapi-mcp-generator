@@ -1,6 +1,7 @@
 /**
  * Security handling utilities for OpenAPI to MCP generator
  */
+import { JSON_MEDIA_TYPE } from './helpers.js';
 import { OpenAPIV3 } from 'openapi-types';
 
 /**
@@ -785,7 +786,7 @@ async function executeApiTool(
     let urlPath = definition.pathTemplate;
     const queryParams: Record<string, any> = {};
     const headers: Record<string, string> = { 'Accept': 'application/json' };
-    let requestBodyData: any = undefined;
+    let requestBodyData: string | undefined;
     const cookiePairs: [string, string][] = [];
 
     // Apply parameters to the URL path, query, headers, or cookies
@@ -825,7 +826,10 @@ async function executeApiTool(
 
     // Handle request body if needed
     if (definition.requestBodyContentType && typeof validatedArgs['requestBody'] !== 'undefined') {
-        requestBodyData = validatedArgs['requestBody'];
+        const body = validatedArgs['requestBody'];
+        requestBodyData = ${JSON_MEDIA_TYPE}.test(definition.requestBodyContentType)
+            ? JSON.stringify(body)
+            : String(body);
         headers['content-type'] = definition.requestBodyContentType;
     }
 ${forwardedHeadersCode}${customAuthCall}${builtinAuthGuardOpen}${securityCode}${builtinAuthGuardClose}
@@ -849,7 +853,8 @@ ${headerPassthroughCode}
         }
         return search.toString();
       },${insecureAgentToolConfig}
-      ...(requestBodyData !== undefined && { data: requestBodyData }),
+      // The body is already encoded. Axios otherwise reinterprets strings and JSON sequences.
+      ...(requestBodyData !== undefined && { data: requestBodyData, transformRequest: [] }),
     };
 
     // Log request info to stderr (doesn't affect MCP output)

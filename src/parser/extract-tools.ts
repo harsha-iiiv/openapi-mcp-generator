@@ -6,7 +6,7 @@ import type { JSONSchema7, JSONSchema7TypeName } from 'json-schema';
 import { createHash } from 'crypto';
 import { generateOperationId } from '../utils/code-gen.js';
 import { ExecutionParameter, McpToolAnnotations, McpToolDefinition } from '../types/index.js';
-import { shouldIncludeOperationForMcp } from '../utils/helpers.js';
+import { JSON_MEDIA_TYPE, shouldIncludeOperationForMcp } from '../utils/helpers.js';
 import { normalizeUrl, resolveServerUrl } from '../utils/url.js';
 
 /** Default maximum tool name length (Claude Desktop limit). */
@@ -228,12 +228,6 @@ export function getToolTitle(operation: object): string | undefined {
   }
   return undefined;
 }
-
-/**
- * JSON media types: `application/json` or a `+json` suffix type such as
- * `application/vnd.api+json`, with or without parameters (`; charset=utf-8`).
- */
-const JSON_MEDIA_TYPE = /^application\/(?:[^;\s]+\+)?json\s*(?:;|$)/i;
 
 /**
  * Picks the request body media type whose schema becomes the tool's

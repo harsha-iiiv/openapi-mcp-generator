@@ -38,6 +38,7 @@ interface RecordedRequest {
   path: string;
   query: Record<string, string>;
   headers: http.IncomingHttpHeaders;
+  rawBody: string;
   body: unknown;
 }
 
@@ -66,6 +67,7 @@ function startUpstream(): Promise<Upstream> {
         path: url.pathname,
         query: Object.fromEntries(url.searchParams),
         headers: req.headers,
+        rawBody: raw,
         body,
       };
       requests.push(record);
@@ -383,6 +385,58 @@ describe('input schema fidelity seen by clients', () => {
       const outOfRange = await client.callTool('getPet', { petId: 1, limit: 0 });
       expect(outOfRange.isError, client.label).toBe(true);
       expect(textOf(outOfRange), client.label).toContain('/limit:');
+    }
+  });
+});
+
+describe('request body encoding', () => {
+  const cases = [
+    { name: 'vendorObject', media: 'application/vnd.api+json', value: { x: 1 } },
+    { name: 'vendorString', media: 'application/vnd.api+json', value: 'hello' },
+    { name: 'mixedCase', media: 'Application/JSON', value: 'true' },
+    { name: 'vendorBoolean', media: 'application/problem+json', value: false },
+    { name: 'parameterized', media: 'application/json; charset=utf-8', value: 42 },
+    { name: 'sequence', media: 'Application/JSON-SEQ', value: '\u001e1\n', raw: true },
+    { name: 'lowerSequence', media: 'application/json-seq', value: '\u001e1\n', raw: true },
+    { name: 'ndjson', media: 'application/x-ndjson', value: '1\n2\n', raw: true },
+  ];
+  let clients: AnyClient[] = [];
+
+  beforeAll(async () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.3',
+      info: { title: 'Request media types', version: '1' },
+      servers: [{ url: upstream.url }],
+      paths: {},
+    };
+    for (const { name, media, value } of cases) {
+      const schema: OpenAPIV3.SchemaObject =
+        typeof value === 'object'
+          ? { type: 'object' }
+          : { type: typeof value as 'string' | 'number' | 'boolean' };
+      spec.paths['/' + name] = {
+        post: {
+          operationId: name,
+          requestBody: { required: true, content: { [media]: { schema } } },
+          responses: { '200': { description: 'ok' } },
+        },
+      };
+    }
+    clients = await connectAll(workdir, 'media', spec);
+  }, 120_000);
+
+  afterAll(async () => {
+    for (const client of clients) await client.close();
+  });
+
+  it.each(cases)('sends the expected bytes for $name', async ({ name, media, value, raw }) => {
+    for (const client of clients) {
+      const before = upstream.requests.length;
+      const result = await client.callTool(name, { requestBody: value });
+      expect(result.isError ?? false, client.label).toBe(false);
+      const seen = upstream.requests[before];
+      expect(seen.headers['content-type'], client.label).toBe(media);
+      expect(seen.rawBody, client.label).toBe(raw ? value : JSON.stringify(value));
     }
   });
 });

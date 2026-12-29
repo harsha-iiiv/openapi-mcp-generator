@@ -3,6 +3,9 @@
  */
 import { OpenAPIV3 } from 'openapi-types';
 
+/** A single JSON document, including application/*+json and optional media parameters. */
+export const JSON_MEDIA_TYPE = /^application\/(?:[^;\s]+\+)?json\s*(?:;|$)/i;
+
 /**
  * Safely stringify a JSON object with proper error handling
  *
