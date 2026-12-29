@@ -6,7 +6,7 @@ import type { JSONSchema7, JSONSchema7TypeName } from 'json-schema';
 import { createHash } from 'crypto';
 import { generateOperationId } from '../utils/code-gen.js';
 import { ExecutionParameter, McpToolAnnotations, McpToolDefinition } from '../types/index.js';
-import { shouldIncludeOperationForMcp } from '../utils/helpers.js';
+import { JSON_MEDIA_TYPE, shouldIncludeOperationForMcp } from '../utils/helpers.js';
 import { normalizeUrl, resolveServerUrl } from '../utils/url.js';
 
 /** Default maximum tool name length (Claude Desktop limit). */
@@ -227,6 +227,22 @@ export function getToolTitle(operation: object): string | undefined {
     if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
   }
   return undefined;
+}
+
+/**
+ * Picks the request body media type whose schema becomes the tool's
+ * `requestBody` argument: exact `application/json` when it declares a schema,
+ * otherwise the first other JSON media type that does.
+ */
+function findJsonRequestContent(
+  content: OpenAPIV3.RequestBodyObject['content'] | undefined
+): [string, OpenAPIV3.MediaTypeObject] | undefined {
+  if (!content) return undefined;
+  const exact = content['application/json'];
+  if (exact?.schema) return ['application/json', exact];
+  return Object.entries(content).find(
+    ([type, media]) => JSON_MEDIA_TYPE.test(type) && media?.schema
+  );
 }
 
 /**
@@ -457,13 +473,14 @@ export function generateInputSchemaAndDetails(
 
   if (operation.requestBody) {
     const opRequestBody = operation.requestBody as OpenAPIV3.RequestBodyObject;
-    const jsonContent = opRequestBody.content?.['application/json'];
+    const jsonEntry = findJsonRequestContent(opRequestBody.content);
+    const jsonContent = jsonEntry?.[1];
     const firstContent = opRequestBody.content
       ? Object.entries(opRequestBody.content)[0]
       : undefined;
 
-    if (jsonContent?.schema) {
-      requestBodyContentType = 'application/json';
+    if (jsonEntry && jsonContent?.schema) {
+      requestBodyContentType = jsonEntry[0];
       const bodySchema = mapOpenApiSchemaToJsonSchema(
         jsonContent.schema as OpenAPIV3.SchemaObject,
         {

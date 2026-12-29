@@ -18,6 +18,7 @@ import {
   withoutOutputSchemas,
 } from '../utils/code-gen.js';
 import { generateWorkerPlaygroundModule } from './playground.js';
+import { JSON_MEDIA_TYPE } from '../utils/helpers.js';
 
 /** A single generated file, relative to the output project root. */
 export interface GeneratedFile {
@@ -503,8 +504,9 @@ async function executeApiTool(
     let body: string | undefined;
     if (bodyArg !== undefined && def.requestBodyContentType) {
       headers['content-type'] = def.requestBodyContentType;
-      body =
-        def.requestBodyContentType.includes('json') ? JSON.stringify(bodyArg) : String(bodyArg);
+      body = ${JSON_MEDIA_TYPE}.test(def.requestBodyContentType)
+        ? JSON.stringify(bodyArg)
+        : String(bodyArg);
     }
 
     // Upstream credentials: OR across requirement objects, AND within one (see upstream-auth.ts).
