@@ -159,7 +159,7 @@ main().catch((error) => {
   // Generate the full server code
   return `#!/usr/bin/env node
 /**
- * MCP Server generated from OpenAPI spec for ${serverName} v${serverVersion}
+ * MCP Server generated from an OpenAPI specification.
  * Generated on: ${new Date().toISOString()}
  */
 
