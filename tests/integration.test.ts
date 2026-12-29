@@ -93,6 +93,36 @@ describe('integration: generate + typecheck', () => {
     expect(res.ok, res.output).toBe(true);
   });
 
+  it('preserves quotes, backslashes and comment terminators in spec values', () => {
+    const version = '1.0 */ preview "beta"\\build';
+    const route = '/items/"quoted"';
+    const media = 'application/json; charset="utf-8"';
+    const input = path.join(workdir, 'escaping.json');
+    const out = path.join(workdir, 'escaping');
+    fs.writeFileSync(
+      input,
+      JSON.stringify({
+        openapi: '3.0.3',
+        info: { title: 'Escaping', version },
+        servers: [{ url: 'https://example.com' }],
+        paths: {
+          [route]: {
+            post: {
+              operationId: 'createItem',
+              requestBody: { content: { [media]: { schema: { type: 'object' } } } },
+              responses: { '200': { description: 'ok' } },
+            },
+          },
+        },
+      })
+    );
+    execFileSync('node', [cliEntry, '-i', input, '-o', out, '--force'], { stdio: 'pipe' });
+    const source = fs.readFileSync(path.join(out, 'src', 'index.ts'), 'utf8');
+    for (const value of [version, route, media]) expect(source).toContain(JSON.stringify(value));
+    const result = typecheckGenerated(path.join(out, 'src'));
+    expect(result.ok, result.output).toBe(true);
+  });
+
   it('generates with all opt-in flags and still type-checks', () => {
     const out = path.join(workdir, 'full');
     generate(out, [
