@@ -359,9 +359,10 @@ You can give each preview deployment its own [database branch](https://neon.com/
 
 Set `DATABASE_URL` only in your REST API's environment. The generated MCP server calls the API
 over HTTP. Set `API_BASE_URL` on the MCP server to override the spec's root server URL.
-Absolute server URLs on operations or path items take precedence over `API_BASE_URL`. Check
-them before sending preview traffic. See **Per-operation and per-path servers** under
-[CLI Options](#cli-options).
+Before sending preview requests, check the server URLs on operations and path items.
+Both absolute URLs and scheme-relative URLs such as `//production.example/v2` can send
+writes to production even when `API_BASE_URL` points to a preview host. See
+**Per-operation and per-path servers** under [CLI Options](#cli-options).
 
 **Optional extension:** You can add a tool-call audit log to the generated TypeScript and store
 it in Neon to share audit history across replicas.
