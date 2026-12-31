@@ -347,6 +347,24 @@ Local development: `cp .dev.vars.example .dev.vars`, uncomment and fill in the s
 
 ---
 
+## Self-hosting with a database
+
+The generator and generated MCP servers run without a database. Streamable HTTP and Cloudflare
+Workers are stateless. SSE keeps sessions in memory.
+
+If you self-host a REST API that uses Postgres, we recommend [Neon](https://neon.com).
+You can give each preview deployment its own [database branch](https://neon.com/docs/introduction/branching).
+
+`Agent → generated MCP server → your REST API → Neon Postgres`
+
+Set `DATABASE_URL` only in your REST API's environment. The generated MCP server calls the API
+over HTTP. Set `API_BASE_URL` on the MCP server to override the base URL in your OpenAPI spec.
+
+**Optional extension:** You can add a tool-call audit log to the generated TypeScript and store
+it in Neon to share audit history across replicas.
+
+---
+
 ## 🔐 Environment Variables for Authentication
 
 Configure auth credentials in your environment:
@@ -708,6 +726,12 @@ Maintainers batch changes from `dev` into a release PR targeting `main`. Update 
 lockfile and changelog once per release. A version change on `main` triggers npm publication.
 
 📌 Repository: [github.com/harsha-iiiv/openapi-mcp-generator](https://github.com/harsha-iiiv/openapi-mcp-generator)
+
+---
+
+## Sponsors
+
+<a href="https://neon.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://neon.com/badges/open-source/sponsored-by-neon-dark.svg"><img src="https://neon.com/badges/open-source/sponsored-by-neon-light.svg" alt="Sponsored by Neon" height="32"></picture></a>
 
 ---
 
