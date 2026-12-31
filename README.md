@@ -358,7 +358,10 @@ You can give each preview deployment its own [database branch](https://neon.com/
 `Agent → generated MCP server → your REST API → Neon Postgres`
 
 Set `DATABASE_URL` only in your REST API's environment. The generated MCP server calls the API
-over HTTP. Set `API_BASE_URL` on the MCP server to override the base URL in your OpenAPI spec.
+over HTTP. Set `API_BASE_URL` on the MCP server to override the spec's root server URL.
+Absolute server URLs on operations or path items take precedence over `API_BASE_URL`. Check
+them before sending preview traffic. See **Per-operation and per-path servers** under
+[CLI Options](#cli-options).
 
 **Optional extension:** You can add a tool-call audit log to the generated TypeScript and store
 it in Neon to share audit history across replicas.
