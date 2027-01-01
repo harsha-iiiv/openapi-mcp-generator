@@ -5,6 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { resolveServerUrl } from '../src/utils/url.js';
 import { fileURLToPath } from 'node:url';
+import { Validator } from '@cfworker/json-schema';
 import { OpenAPIV3 } from 'openapi-types';
 
 import { getServerInstructions, sanitizeForTemplate } from '../src/utils/helpers.js';
@@ -256,6 +257,33 @@ describe('JSON Schema fidelity of input schemas', () => {
     expect(body.required).toEqual(['name']);
     expect(Object.keys(body.properties.owner.properties)).toEqual(['email']);
     expect(body.properties.owner.required).toBeUndefined();
+  });
+
+  it('drops readOnly properties from required across composed schemas', () => {
+    const base = {
+      type: 'object',
+      properties: { id: { type: 'string', readOnly: true }, name: { type: 'string' } },
+    };
+    const request = { direction: 'request' } as const;
+    const inBranch: any = { allOf: [base, { type: 'object', required: ['id', 'name'] }] };
+    expect((mapOpenApiSchemaToJsonSchema(inBranch, request) as any).allOf[1].required).toEqual([
+      'name',
+    ]);
+    const outside: any = { allOf: [{ allOf: [base] }], required: ['id'] };
+    expect(mapOpenApiSchemaToJsonSchema(outside, request)).not.toHaveProperty('required');
+    const alternatives: any = { ...base, anyOf: [{ required: ['id', 'name'] }] };
+    expect((mapOpenApiSchemaToJsonSchema(alternatives, request) as any).anyOf).toEqual([
+      { required: ['name'] },
+    ]);
+    // A nested object has properties of its own.
+    const nested: any = { ...base, allOf: [{ properties: { owner: { required: ['id'] } } }] };
+    const owner = (mapOpenApiSchemaToJsonSchema(nested, request) as any).allOf[0].properties.owner;
+    expect(owner.required).toEqual(['id']);
+    // Without a direction, and in responses, nothing changes.
+    expect((mapOpenApiSchemaToJsonSchema(inBranch) as any).allOf[1].required).toEqual([
+      'id',
+      'name',
+    ]);
   });
 
   it('drops writeOnly properties when mapping a response schema', () => {
@@ -738,6 +766,32 @@ describe('#77 OpenAPI 3.0 exclusiveMinimum conversion', () => {
     node.properties.child = { allOf: [node] };
     const mapped = mapOpenApiSchemaToJsonSchema(node) as any;
     expect(mapped.properties.child.allOf[0]).toEqual({ type: 'object' });
+  });
+
+  it('accepts at a cycle what the recursive schema accepts', () => {
+    const json: any = { oneOf: [{ type: 'string' }, { type: 'number' }] };
+    json.oneOf.push({ type: 'array', items: json }, { type: 'object', additionalProperties: json });
+    const jsonValidator = new Validator(mapOpenApiSchemaToJsonSchema(json) as any, '2020-12');
+    for (const value of ['a', ['a', 1], { a: 'b' }, { a: ['b', { c: 1 }] }]) {
+      expect(jsonValidator.validate(value).valid, JSON.stringify(value)).toBe(true);
+    }
+    expect(jsonValidator.validate(true).valid).toBe(false);
+
+    const list: any = { type: 'array' };
+    list.items = list;
+    expect(mapOpenApiSchemaToJsonSchema(list)).toEqual({ type: 'array', items: { type: 'array' } });
+
+    const node: any = { type: 'object', nullable: true, properties: {} };
+    node.properties.next = node;
+    expect((mapOpenApiSchemaToJsonSchema(node) as any).properties.next).toEqual({
+      type: ['object', 'null'],
+    });
+
+    const untyped: any = { properties: {} };
+    untyped.properties.next = untyped;
+    expect((mapOpenApiSchemaToJsonSchema(untyped) as any).properties.next).toEqual({
+      type: 'object',
+    });
   });
 
   it('emits the converted bound in an operation request-body input schema', () => {

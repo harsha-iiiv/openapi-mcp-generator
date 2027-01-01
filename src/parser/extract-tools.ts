@@ -612,6 +612,46 @@ function normalizeExclusiveBound(schema: Record<string, any>, bound: 'minimum' |
   }
 }
 
+/** The keyword marking properties that are not sent in the given direction. */
+function hiddenKeywordFor(direction: MapSchemaOptions['direction']): string | undefined {
+  if (direction === 'request') return 'readOnly';
+  if (direction === 'response') return 'writeOnly';
+  return undefined;
+}
+
+/** Names of the properties marked with `keyword` in a schema or its allOf branches. */
+function collectHiddenProperties(
+  schema: unknown,
+  keyword: string,
+  names: Set<string> = new Set(),
+  visited: Set<object> = new Set()
+): Set<string> {
+  if (schema === null || typeof schema !== 'object' || visited.has(schema)) return names;
+  visited.add(schema);
+  const { properties, allOf } = schema as Record<string, any>;
+  if (properties !== null && typeof properties === 'object' && !Array.isArray(properties)) {
+    for (const [name, child] of Object.entries<any>(properties)) {
+      if (child !== null && typeof child === 'object' && child[keyword] === true) names.add(name);
+    }
+  }
+  if (Array.isArray(allOf)) {
+    for (const branch of allOf) collectHiddenProperties(branch, keyword, names, visited);
+  }
+  return names;
+}
+
+/**
+ * Stands in for a recursive schema where the recursion is cut. Keeps only the
+ * declared type, so it does not reject a value the schema itself accepts. A
+ * schema with properties but no type is taken to describe an object.
+ */
+function recursivePlaceholder(schema: Record<string, any>): JSONSchema7 {
+  const types = Array.isArray(schema.type) ? [...schema.type] : schema.type ? [schema.type] : [];
+  if (types.length === 0) return schema.properties && !schema.nullable ? { type: 'object' } : {};
+  if (schema.nullable && !types.includes('null')) types.push('null');
+  return { type: types.length === 1 ? types[0] : types };
+}
+
 /** Options for {@link mapOpenApiSchemaToJsonSchema}. */
 export interface MapSchemaOptions {
   /**
@@ -635,12 +675,14 @@ export interface MapSchemaOptions {
  * @param schema OpenAPI schema object or reference
  * @param options Mapping options (request/response direction)
  * @param seen Schemas on the current recursion path, used to break cycles
+ * @param hiddenByParent Property names the composing schema drops in this direction
  * @returns JSON Schema representation
  */
 export function mapOpenApiSchemaToJsonSchema(
   schema: OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject,
   options: MapSchemaOptions = {},
-  seen: WeakSet<object> = new WeakSet()
+  seen: WeakSet<object> = new WeakSet(),
+  hiddenByParent: ReadonlySet<string> = new Set()
 ): JSONSchema7 | boolean {
   // Handle boolean schemas
   if (typeof schema === 'boolean') return schema;
@@ -655,9 +697,9 @@ export function mapOpenApiSchemaToJsonSchema(
   // Detect cycles
   if (seen.has(schema)) {
     console.warn(
-      `Cycle detected in schema${schema.title ? ` "${schema.title}"` : ''}, returning generic object to break recursion.`
+      `Cycle detected in schema${schema.title ? ` "${schema.title}"` : ''}, keeping only its type to break recursion.`
     );
-    return { type: 'object' };
+    return recursivePlaceholder(schema);
   }
   seen.add(schema);
 
@@ -692,19 +734,18 @@ export function mapOpenApiSchemaToJsonSchema(
       }
     }
 
-    const mapChild = (child: unknown): unknown =>
+    const mapChild = (child: unknown, hiddenNames?: ReadonlySet<string>): unknown =>
       child !== null && typeof child === 'object' && !Array.isArray(child)
-        ? mapOpenApiSchemaToJsonSchema(child as OpenAPIV3.SchemaObject, options, seen)
+        ? mapOpenApiSchemaToJsonSchema(child as OpenAPIV3.SchemaObject, options, seen, hiddenNames)
         : child;
 
     // Drop properties this direction never carries: readOnly ones from requests,
     // writeOnly ones from responses (and from `required`, so it stays satisfiable).
-    const hiddenKeyword =
-      options.direction === 'request'
-        ? 'readOnly'
-        : options.direction === 'response'
-          ? 'writeOnly'
-          : undefined;
+    // With allOf, `required` can be in another branch than the property itself.
+    const hiddenKeyword = hiddenKeywordFor(options.direction);
+    const hiddenNames = hiddenKeyword
+      ? collectHiddenProperties(schema, hiddenKeyword, new Set(hiddenByParent))
+      : hiddenByParent;
     const properties = jsonSchema.properties;
     if (
       hiddenKeyword &&
@@ -720,12 +761,12 @@ export function mapOpenApiSchemaToJsonSchema(
         jsonSchema.properties = Object.fromEntries(
           Object.entries(properties).filter(([name]) => !hidden.includes(name))
         );
-        if (Array.isArray(jsonSchema.required)) {
-          const required = jsonSchema.required.filter((name: string) => !hidden.includes(name));
-          if (required.length > 0) jsonSchema.required = required;
-          else delete jsonSchema.required;
-        }
       }
+    }
+    if (hiddenNames.size > 0 && Array.isArray(jsonSchema.required)) {
+      const required = jsonSchema.required.filter((name: string) => !hiddenNames.has(name));
+      if (required.length > 0) jsonSchema.required = required;
+      else delete jsonSchema.required;
     }
 
     for (const keyword of SINGLE_SCHEMA_KEYWORDS) {
@@ -734,12 +775,16 @@ export function mapOpenApiSchemaToJsonSchema(
     // items is one schema (OpenAPI 3.0 / 3.1) or a tuple (older drafts)
     if ('items' in jsonSchema) {
       jsonSchema.items = Array.isArray(jsonSchema.items)
-        ? jsonSchema.items.map(mapChild)
+        ? jsonSchema.items.map((item: unknown) => mapChild(item))
         : mapChild(jsonSchema.items);
     }
     for (const keyword of SCHEMA_ARRAY_KEYWORDS) {
-      if (Array.isArray(jsonSchema[keyword]))
-        jsonSchema[keyword] = jsonSchema[keyword].map(mapChild);
+      if (!Array.isArray(jsonSchema[keyword])) continue;
+      // Composition branches describe the same object; prefixItems ones do not.
+      const branchHiddenNames = keyword === 'prefixItems' ? undefined : hiddenNames;
+      jsonSchema[keyword] = jsonSchema[keyword].map((branch: unknown) =>
+        mapChild(branch, branchHiddenNames)
+      );
     }
     for (const keyword of SCHEMA_MAP_KEYWORDS) {
       const map = jsonSchema[keyword];
