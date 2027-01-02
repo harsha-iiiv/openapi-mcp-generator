@@ -448,6 +448,8 @@ scheme declares a client credentials flow.
   require custom handling.
 - **References.** Where a schema refers back to itself, the generator keeps only its type.
   It uses a generic object at unresolved references. Validation at those points covers only the type.
+  Around a cut recursion, `oneOf` becomes `anyOf` and `not`, `if` and `unevaluated*` are left out
+  where they could otherwise reject valid arguments.
 
 ### Upstream limits and logs
 

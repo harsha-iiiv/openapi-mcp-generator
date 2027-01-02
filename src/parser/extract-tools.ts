@@ -596,6 +596,9 @@ const SCHEMA_MAP_KEYWORDS = [
   'definitions',
 ] as const;
 
+/** Keywords whose subschemas describe the same value as the schema they are in. */
+const IN_PLACE_KEYWORDS = ['allOf', 'anyOf', 'oneOf', 'then', 'else', 'dependentSchemas'] as const;
+
 /**
  * OpenAPI 3.0 writes exclusive bounds as a boolean next to minimum/maximum;
  * JSON Schema (and OpenAPI 3.1) writes the bound itself. Converts the 3.0 form
@@ -640,6 +643,11 @@ function collectHiddenProperties(
   return names;
 }
 
+/** Mapped schemas that accept more than their source, because recursion is cut in them. */
+const loosened = new WeakSet<object>();
+/** Those where it is cut in the schema itself, so that they may not list all of its properties. */
+const cutInPlace = new WeakSet<object>();
+
 /**
  * Stands in for a recursive schema where the recursion is cut. Keeps only the
  * declared type, so it does not reject a value the schema itself accepts. A
@@ -647,9 +655,53 @@ function collectHiddenProperties(
  */
 function recursivePlaceholder(schema: Record<string, any>): JSONSchema7 {
   const types = Array.isArray(schema.type) ? [...schema.type] : schema.type ? [schema.type] : [];
-  if (types.length === 0) return schema.properties && !schema.nullable ? { type: 'object' } : {};
-  if (schema.nullable && !types.includes('null')) types.push('null');
-  return { type: types.length === 1 ? types[0] : types };
+  const placeholder: JSONSchema7 = {};
+  if (types.length > 0) {
+    if (schema.nullable && !types.includes('null')) types.push('null');
+    placeholder.type = types.length === 1 ? types[0] : types;
+  } else if (schema.properties && !schema.nullable) {
+    placeholder.type = 'object';
+  }
+  loosened.add(placeholder);
+  cutInPlace.add(placeholder);
+  return placeholder;
+}
+
+/** Whether a value, or an entry of a list or map, is a schema in the given set. */
+function containsSchemaOf(schemas: WeakSet<object>, value: unknown): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  return schemas.has(value) || Object.values(value).some((entry) => schemas.has(entry));
+}
+
+/**
+ * Keeps a mapped schema from rejecting what its source accepts when recursion is
+ * cut in a subschema. Some keywords reject more when a subschema accepts more:
+ * `oneOf` if a second branch matches, `not`, `if`, and `unevaluated*` if a branch
+ * no longer lists its properties or items.
+ */
+function loosenAroundCuts(jsonSchema: Record<string, any>): void {
+  const { anyOf, oneOf } = jsonSchema;
+  const cutsCondition = containsSchemaOf(loosened, jsonSchema.if);
+  if (
+    cutsCondition ||
+    IN_PLACE_KEYWORDS.some((keyword) => containsSchemaOf(cutInPlace, jsonSchema[keyword]))
+  ) {
+    cutInPlace.add(jsonSchema);
+    delete jsonSchema.unevaluatedProperties;
+    delete jsonSchema.unevaluatedItems;
+  }
+  if (cutsCondition) {
+    delete jsonSchema.if;
+    delete jsonSchema.then;
+    delete jsonSchema.else;
+  }
+  if (containsSchemaOf(loosened, oneOf)) {
+    if (anyOf) jsonSchema.allOf = [...(jsonSchema.allOf ?? []), { anyOf }];
+    jsonSchema.anyOf = oneOf;
+    delete jsonSchema.oneOf;
+  }
+  if (containsSchemaOf(loosened, jsonSchema.not)) delete jsonSchema.not;
+  loosened.add(jsonSchema);
 }
 
 /** Options for {@link mapOpenApiSchemaToJsonSchema}. */
@@ -734,10 +786,18 @@ export function mapOpenApiSchemaToJsonSchema(
       }
     }
 
-    const mapChild = (child: unknown, hiddenNames?: ReadonlySet<string>): unknown =>
-      child !== null && typeof child === 'object' && !Array.isArray(child)
-        ? mapOpenApiSchemaToJsonSchema(child as OpenAPIV3.SchemaObject, options, seen, hiddenNames)
-        : child;
+    let hasCut = false;
+    const mapChild = (child: unknown, hiddenNames?: ReadonlySet<string>): unknown => {
+      if (child === null || typeof child !== 'object' || Array.isArray(child)) return child;
+      const mapped = mapOpenApiSchemaToJsonSchema(
+        child as OpenAPIV3.SchemaObject,
+        options,
+        seen,
+        hiddenNames
+      );
+      hasCut ||= typeof mapped === 'object' && loosened.has(mapped);
+      return mapped;
+    };
 
     // Drop properties this direction never carries: readOnly ones from requests,
     // writeOnly ones from responses (and from `required`, so it stays satisfiable).
@@ -794,6 +854,7 @@ export function mapOpenApiSchemaToJsonSchema(
       jsonSchema[keyword] = mapped;
     }
 
+    if (hasCut) loosenAroundCuts(jsonSchema);
     return jsonSchema as JSONSchema7;
   } finally {
     seen.delete(schema);

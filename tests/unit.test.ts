@@ -794,6 +794,58 @@ describe('#77 OpenAPI 3.0 exclusiveMinimum conversion', () => {
     });
   });
 
+  it('accepts at a cycle what the keywords around it accept', () => {
+    const accepts = (schema: any, ...values: unknown[]) => {
+      const validator = new Validator(mapOpenApiSchemaToJsonSchema(schema) as any, '2020-12');
+      for (const value of values) {
+        expect(validator.validate(value).valid, JSON.stringify(value)).toBe(true);
+      }
+    };
+
+    // Both branches match once the items of the first one can be anything.
+    const overlapping: any = {
+      anyOf: [{ type: 'array' }, { type: 'object' }],
+      oneOf: [{ type: 'array', items: { type: 'string' } }],
+    };
+    overlapping.oneOf.push({ type: 'array', items: overlapping });
+    accepts(overlapping, ['x'], [['x']]);
+    expect(mapOpenApiSchemaToJsonSchema(overlapping)).toEqual({
+      allOf: [{ anyOf: [{ type: 'array' }, { type: 'object' }] }],
+      anyOf: [
+        { type: 'array', items: { type: 'string' } },
+        { type: 'array', items: {} },
+      ],
+    });
+
+    const negated: any = { type: 'array' };
+    negated.not = { type: 'array', items: negated, minItems: 1 };
+    accepts(negated, ['x']);
+
+    const conditional: any = { type: 'array', then: { maxItems: 1 }, else: { maxItems: 2 } };
+    conditional.if = { items: conditional };
+    accepts(conditional, ['x', 'y']);
+
+    // The properties of the base are not known where the recursion is cut.
+    const base: any = { type: 'object', properties: { name: { type: 'string' } } };
+    base.properties.child = { allOf: [base], unevaluatedProperties: false };
+    accepts(base, { name: 'a', child: { name: 'b' } });
+  });
+
+  it('keeps the keywords that recursion elsewhere does not affect', () => {
+    const node: any = {
+      type: 'object',
+      oneOf: [{ required: ['name'] }, { required: ['id'] }],
+      not: { required: ['ref'] },
+      unevaluatedProperties: false,
+      properties: { name: { type: 'string' }, id: { type: 'string' } },
+    };
+    node.properties.child = node;
+    expect(mapOpenApiSchemaToJsonSchema(node)).toEqual({
+      ...node,
+      properties: { ...node.properties, child: { type: 'object' } },
+    });
+  });
+
   it('emits the converted bound in an operation request-body input schema', () => {
     const [tool] = extractToolsFromApi({
       openapi: '3.0.3',
