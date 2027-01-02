@@ -446,8 +446,10 @@ scheme declares a client credentials flow.
   per-field `style`, `explode` and `allowReserved`. Other media types use raw strings.
   Multipart assembly, per-part headers, binary file streaming and automatic base64 decoding
   require custom handling.
-- **References.** The generator uses a generic object at recursive or unresolved references.
-  Validation at those points covers only the object type.
+- **References.** Where a schema refers back to itself, the generator keeps only its type.
+  It uses a generic object at unresolved references. Validation at those points covers only the type.
+  Around a cut recursion, `oneOf` becomes `anyOf` and `not`, `if` and `unevaluated*` are left out
+  where they could otherwise reject valid arguments.
 
 ### Upstream limits and logs
 
